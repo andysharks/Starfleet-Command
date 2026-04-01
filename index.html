@@ -346,7 +346,7 @@ function doBuild(kind){
   const s=new Ship(kind,G.turn,p.row,p.col);
   s.hasMoved=true; s.shotsUsed=s.shotsPerTurn;
   G.ships.push(s);
-  G.showBuild=false; G.buildPlanet=null;
+  G.showBuild=true; G.buildPlanet=null;
   G.msg=`Built ${d.name}! (-${d.cost} scrap)`;
 }
 
