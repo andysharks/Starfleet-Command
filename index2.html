@@ -1,0 +1,843 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>Space Conquest</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#06081a; display:flex; align-items:center; justify-content:center;
+         height:100vh; overflow:hidden; font-family:'Segoe UI',sans-serif; }
+  canvas { display:block; cursor:crosshair; }
+</style>
+</head>
+<body>
+<canvas id="c"></canvas>
+<script>
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+
+// ── Dimensions ────────────────────────────────────────────────────────────────
+const NODES   = 12;
+const SPACE   = 56;
+const MARGIN  = 38;
+const BOARD_W = MARGIN * 2 + (NODES - 1) * SPACE;
+const BOARD_H = MARGIN * 2 + (NODES - 1) * SPACE;
+const SIDEBAR = 210;
+const PANEL   = 100;
+const W       = BOARD_W + SIDEBAR;
+const H       = BOARD_H + PANEL;
+canvas.width = W; canvas.height = H;
+
+function nx(c){ return MARGIN + c * SPACE; }
+function ny(r){ return MARGIN + r * SPACE; }
+
+// ── Palette ───────────────────────────────────────────────────────────────────
+const C = {
+  bg:        '#06081a',
+  board:     '#080e24',
+  gridLine:  '#1a2448',
+  sidebarBg: '#05070f',
+  sidebarDiv:'#141c38',
+  p1:        '#00b4ff',
+  p2:        '#ff4a3c',
+  base:      '#8899cc',
+  dim:       '#2a3450',
+  dimText:   '#4a5880',
+  gold:      '#ffc832',
+  white:     '#e8eeff',
+  selWhite:  '#ffffff',
+  panelBg:   '#05070f',
+  panelLine: '#141c38',
+  planetNeu: '#1e2438',
+  planetP1:  '#003460',
+  planetP2:  '#5a1008',
+  baseP1:    '#00b4ff',
+  baseP2:    '#ff4a3c',
+  moveDot:   'rgba(0,240,100,0.82)',
+  hpFull:    '#3cd45a',
+  hpMid:     '#e0a020',
+  hpLow:     '#e03030',
+};
+
+// ── Ship sizes on board (half-width) ─────────────────────────────────────────
+const SHIP_SZ = { cruiser:20, destroyer:11, base:13 };
+
+// ── Ship defs  (COST, HP, MOVE, DMG, SHOTSPERTURN, RANGE) ────────────────────
+const SHIP_DEFS = {
+  cruiser:   { name:'Cruiser',   cost:2, hp:6, move:0, dmg:2, shots:1, rng:0, sym:'CR' },
+  destroyer: { name:'Destroyer', cost:1, hp:1, move:1, dmg:1, shots:1, rng:1, sym:'DE' },
+  base:      { name:'Base',      cost:0, hp:0, move:0, dmg:0, shots:0, rng:0, sym:'BA' },
+};
+const BUYABLE = ['cruiser','destroyer'];
+
+// ── Stars ─────────────────────────────────────────────────────────────────────
+const stars = [];
+for(let i=0;i<150;i++) stars.push({
+  x:Math.random()*BOARD_W, y:Math.random()*BOARD_H,
+  r:Math.random()<0.6?0.8:1.5, a:0.2+Math.random()*0.55,
+});
+
+// ── Utilities ─────────────────────────────────────────────────────────────────
+let _sid = 0;
+function uid(){ return ++_sid; }
+function manhattan(r1,c1,r2,c2){ return Math.abs(r1-r2)+Math.abs(c1-c2); }
+function inBounds(r,c){ return r>=0&&r<NODES&&c>=0&&c<NODES; }
+function colLabel(c){ return String.fromCharCode(65+c); }
+
+// ── Ship ──────────────────────────────────────────────────────────────────────
+class Ship {
+  constructor(kind, player, row, col){
+    this.id           = uid();
+    this.kind         = kind;
+    this.player       = player;   // 0 = neutral (base), 1 or 2 = player
+    this.row          = row;
+    this.col          = col;
+    const d           = SHIP_DEFS[kind];
+    this.name         = d.name;  this.sym   = d.sym;
+    this.cost         = d.cost;
+    this.maxHp        = d.hp;    this.hp    = d.hp;
+    this.moveRange    = d.move;
+    this.dmg          = d.dmg;
+    this.shotsPerTurn = d.shots; this.shotsUsed = 0;
+    this.rng          = d.rng;
+    this.hasMoved        = false;
+    this.prevRow         = null;   // position before this turn's move (for undo)
+    this.prevCol         = null;
+    this.isSelected      = false;
+    this.isEnemySelected = false;
+  }
+  isBase(){ return this.kind === 'base'; }
+  // Bases are permanent structures — never counted as dead
+  alive(){ return this.isBase() || this.hp > 0; }
+  canMove(){  return !this.isBase() && !this.hasMoved; }
+  canFire(){  return !this.isBase() && this.shotsUsed < this.shotsPerTurn && this.rng > 0; }
+  exhausted(){ return !this.isBase() && !this.canMove() && !this.canFire(); }
+}
+
+// ── Planet (scrap / ownership) ────────────────────────────────────────────────
+class Planet {
+  constructor(row,col,spt){ this.row=row; this.col=col; this.spt=spt; this.owner=0; }
+}
+
+// ── Fleet / node helpers ──────────────────────────────────────────────────────
+function allAt(r,c){ return G.ships.filter(s=>s.alive()&&s.row===r&&s.col===c); }
+function fleetAt(r,c,player){ return G.ships.filter(s=>s.alive()&&s.row===r&&s.col===c&&s.player===player); }
+function basesAt(r,c){ return G.ships.filter(s=>s.alive()&&s.row===r&&s.col===c&&s.isBase()); }
+function shipAt(r,c){ return G.ships.find(s=>s.alive()&&s.row===r&&s.col===c)||null; }
+function planetAt(r,c){ return G.planets.find(p=>p.row===r&&p.col===c)||null; }
+
+function fleetMoveRange(r,c,player){
+  const f=fleetAt(r,c,player);
+  return f.length ? Math.max(...f.map(s=>s.moveRange)) : 0;
+}
+
+// BFS for valid move destinations. Bases are transparent (don't block).
+function fleetReachableCells(fr,fc,player){
+  const fleet=fleetAt(fr,fc,player);
+  const range=fleetMoveRange(fr,fc,player);
+  if(range===0 || fleet.some(s=>s.hasMoved)) return [];
+
+  const key=(r,c)=>r*20+c;
+  const vis=new Set([key(fr,fc)]);
+  const q=[[fr,fc,0]];
+  const dest=[];
+
+  while(q.length){
+    const [r,c,d]=q.shift();
+    if(d>=range) continue;
+    for(const [dr,dc] of [[-1,0],[1,0],[0,-1],[0,1]]){
+      const nr=r+dr, nc=c+dc;
+      if(!inBounds(nr,nc)||vis.has(key(nr,nc))) continue;
+      vis.add(key(nr,nc));
+      const occ=allAt(nr,nc);
+      const hasEnemy    = occ.some(s=>s.player===3-player); // actual enemy (not base/neutral)
+      const hasFriendly = occ.some(s=>s.player===player);
+      if(hasEnemy) continue;
+      dest.push([nr,nc]);
+      if(!hasFriendly) q.push([nr,nc,d+1]);
+    }
+  }
+  return dest;
+}
+
+// ── Serialize / Restore ───────────────────────────────────────────────────────
+function serializeG(){
+  return {
+    planets: G.planets.map(p=>({row:p.row,col:p.col,spt:p.spt,owner:p.owner})),
+    ships:   G.ships.map(s=>({
+      id:s.id,kind:s.kind,player:s.player,row:s.row,col:s.col,
+      maxHp:s.maxHp,hp:s.hp,hasMoved:s.hasMoved,shotsUsed:s.shotsUsed,
+      prevRow:s.prevRow,prevCol:s.prevCol,
+    })),
+    turn:G.turn, scrap:{1:G.scrap[1],2:G.scrap[2]}, turnNum:G.turnNum, _sid,
+  };
+}
+function restoreG(snap){
+  G.planets=snap.planets.map(p=>{ const pl=new Planet(p.row,p.col,p.spt); pl.owner=p.owner; return pl; });
+  G.ships=snap.ships.map(s=>{
+    const sh=new Ship(s.kind,s.player,s.row,s.col);
+    sh.id=s.id; sh.maxHp=s.maxHp; sh.hp=s.hp;
+    sh.hasMoved=s.hasMoved; sh.shotsUsed=s.shotsUsed;
+    sh.prevRow=s.prevRow; sh.prevCol=s.prevCol;
+    return sh;
+  });
+  _sid=snap._sid; G.turn=snap.turn;
+  G.scrap={1:snap.scrap[1],2:snap.scrap[2]}; G.turnNum=snap.turnNum;
+  G.selectedId=null; G.enemySelId=null; G.moveCells=[];
+  G.buildPlanet=null; G.showBuild=false; G.gameOver=null; G.soloMode=false;
+  G.msg=`Player ${G.turn}'s turn restored.`;
+}
+
+// ── Game state ────────────────────────────────────────────────────────────────
+let G={}, turnSnapshot=null;
+
+function newGame(){
+  _sid=0;
+  const pd=[[1,2,1],[1,9,1],[2,5,2],[3,1,1],[3,10,1],[4,4,1],[4,7,2],
+             [5,5,1],[6,6,2],[7,4,1],[7,7,1],[8,2,2],[8,9,1],[9,5,2],[10,2,1],[10,9,1]];
+  const planets=pd.map(([r,c,s])=>new Planet(r,c,s));
+  const ships=[];
+
+  // Place a neutral base at every planet node
+  pd.forEach(([r,c])=>ships.push(new Ship('base',0,r,c)));
+
+  // Player starting ships
+  ships.push(new Ship('cruiser',   1,11,5));
+  ships.push(new Ship('destroyer', 1,10,4));
+  ships.push(new Ship('destroyer', 1,10,6));
+  ships.push(new Ship('cruiser',   2, 0,6));
+  ships.push(new Ship('destroyer', 2, 1,5));
+  ships.push(new Ship('destroyer', 2, 1,7));
+
+  G={ planets, ships, turn:1, scrap:{1:4,2:4},
+      selectedId:null, enemySelId:null, moveCells:[],
+      buildPlanet:null, showBuild:false, soloMode:false,
+      msg:"Player 1's turn — click a ship to select.", gameOver:null, turnNum:1 };
+  turnSnapshot=serializeG();
+}
+
+// ── Selection helpers ─────────────────────────────────────────────────────────
+function ownShip(){   return G.selectedId!=null  ? G.ships.find(s=>s.id===G.selectedId)||null  : null; }
+function enemyShip(){ return G.enemySelId!=null   ? G.ships.find(s=>s.id===G.enemySelId)||null  : null; }
+
+function clearOwnSel(){
+  const s=ownShip(); if(s) s.isSelected=false;
+  G.selectedId=null; G.moveCells=[]; G.soloMode=false;
+}
+function clearEnemySel(){
+  const s=enemyShip(); if(s) s.isEnemySelected=false;
+  G.enemySelId=null;
+}
+function clearAllSel(){ clearOwnSel(); clearEnemySel(); }
+
+// "Own" selection: includes player's ships AND neutral bases at that node
+function ownOrBaseAtNode(r,c){
+  return G.ships.filter(s=>s.alive()&&s.row===r&&s.col===c&&(s.player===G.turn||s.isBase()));
+}
+// "Enemy" targets: enemy ships AND neutral bases at that node
+function enemyOrBaseAtNode(r,c){
+  return G.ships.filter(s=>s.alive()&&s.row===r&&s.col===c&&(s.player===3-G.turn||s.isBase()));
+}
+
+function selectOwn(ship){
+  clearOwnSel();
+  ship.isSelected=true; G.selectedId=ship.id;
+  if(!ship.isBase()){
+    G.moveCells=fleetReachableCells(ship.row,ship.col,G.turn);
+  }
+  const fleet=fleetAt(ship.row,ship.col,G.turn);
+  const allStack=ownOrBaseAtNode(ship.row,ship.col);
+  const canFire=ship.canFire();
+  G.msg=`${ship.name} selected`
+       +(fleet.length>1?` (fleet ×${fleet.length})`:'')+'.'
+       +(G.moveCells.length?' WASD/arrows move.':ship.isBase()?" (Structure \u2014 can't move.)":'') 
+       +(canFire?' [F] Fire.':'')
+       +(allStack.length>1?' [M] cycle.':'');
+}
+
+function selectEnemy(ship){
+  clearEnemySel();
+  ship.isEnemySelected=true; G.enemySelId=ship.id;
+  const allStack=enemyOrBaseAtNode(ship.row,ship.col);
+  G.msg=`${ship.isBase()?'Base':'Enemy '+ship.name} targeted.`
+       +(allStack.length>1?' [N] cycle.':'')+' Select your ship + [F] to fire.';
+}
+
+// ── End turn ──────────────────────────────────────────────────────────────────
+function endTurn(){
+  const cur=G.turn;
+  G.ships.forEach(s=>{
+    if(s.player===cur){ s.hasMoved=false; s.shotsUsed=0; s.prevRow=null; s.prevCol=null; }
+    s.isSelected=false; s.isEnemySelected=false;
+  });
+  // Planet capture: non-base ships capture planet nodes
+  G.planets.forEach(p=>{
+    const sh=G.ships.find(s=>s.alive()&&!s.isBase()&&s.row===p.row&&s.col===p.col);
+    if(sh) p.owner=sh.player;
+  });
+  G.planets.forEach(p=>{ if(p.owner===1||p.owner===2) G.scrap[p.owner]+=p.spt; });
+  G.turn=3-cur; G.selectedId=null; G.enemySelId=null;
+  G.moveCells=[]; G.buildPlanet=null; G.showBuild=false; G.soloMode=false;
+  G.turnNum++;
+  G.msg=`Player ${G.turn}'s turn — click a ship to select.`;
+  // Win: last player with non-base ships alive
+  for(const p of [1,2]){
+    if(!G.ships.some(s=>s.alive()&&!s.isBase()&&s.player===p)) G.gameOver=3-p;
+  }
+  turnSnapshot=serializeG();
+}
+
+// ── Movement ──────────────────────────────────────────────────────────────────
+// Move a ship (or fleet) to (tr,tc). Track prevRow/prevCol. Returns success.
+function doMoveShip(ship, tr, tc, soloOnly){
+  const ships = soloOnly ? [ship] : fleetAt(ship.row,ship.col,G.turn);
+  ships.forEach(s=>{
+    s.prevRow=s.row; s.prevCol=s.col;
+    s.row=tr; s.col=tc; s.hasMoved=true;
+  });
+  G.moveCells=[];
+  G.soloMode=false;
+  G.msg=`${soloOnly?ship.name:'Fleet'} moved to ${colLabel(tc)}${NODES-tr}.`;
+  // Refresh sidebar move cells (now empty since hasMoved)
+}
+
+// Undo a ship's move this turn (return to prevRow/prevCol).
+// soloOnly: only return this ship, not its current fleet-mates.
+function doReturnMove(ship, soloOnly){
+  const tr=ship.prevRow, tc=ship.prevCol;
+  const enemy=G.ships.find(s=>s.alive()&&s.row===tr&&s.col===tc&&s.player===3-G.turn);
+  if(enemy){ G.msg="Can't return — enemy is blocking that node."; return false; }
+  const ships = soloOnly ? [ship] : fleetAt(ship.row,ship.col,G.turn).filter(s=>s.prevRow===tr&&s.prevCol===tc);
+  ships.forEach(s=>{
+    s.row=tr; s.col=tc;
+    s.hasMoved=false; s.prevRow=null; s.prevCol=null;
+  });
+  G.moveCells=[];
+  G.soloMode=false;
+  G.msg=`Move undone — returned to ${colLabel(tc)}${NODES-tr}.`;
+  return true;
+}
+
+// ── Fire ──────────────────────────────────────────────────────────────────────
+function doFire(){
+  const own=ownShip(), en=enemyShip();
+  if(!own){ G.msg="Select your ship first."; return; }
+  if(own.isBase()){ G.msg="Bases can't fire."; return; }
+  if(!en){  G.msg="Click an enemy to target, then [F]."; return; }
+  if(en.isBase()){ G.msg="Can't fire at a structure."; return; }
+  if(!own.canFire()){ G.msg=`${own.name} has no shots left (range ${own.rng}).`; return; }
+  const dist=manhattan(own.row,own.col,en.row,en.col);
+  if(dist>own.rng){ G.msg=`Out of range — dist ${dist}, range ${own.rng}.`; return; }
+  en.hp-=own.dmg; own.shotsUsed++;
+  const dead=!en.alive();
+  G.msg=`${own.name} fires! ${en.name} takes ${own.dmg} dmg.${dead?' DESTROYED!':''}`;
+  if(dead){ G.ships=G.ships.filter(s=>s!==en); clearEnemySel(); }
+  if(own.exhausted()){ clearAllSel(); endTurn(); }
+}
+
+// ── Build ─────────────────────────────────────────────────────────────────────
+function doBuild(kind){
+  const p=G.buildPlanet, d=SHIP_DEFS[kind];
+  if(G.scrap[G.turn]<d.cost){ G.msg='Not enough scrap!'; return; }
+  // Check node for non-base own/enemy occupation
+  const blocker=G.ships.find(s=>s.alive()&&!s.isBase()&&s.row===p.row&&s.col===p.col);
+  if(blocker){ G.msg='Node occupied!'; return; }
+  G.scrap[G.turn]-=d.cost;
+  const s=new Ship(kind,G.turn,p.row,p.col);
+  s.hasMoved=true; s.shotsUsed=s.shotsPerTurn;
+  G.ships.push(s);
+  G.showBuild=false; G.buildPlanet=null;
+  G.msg=`Built ${d.name}! (-${d.cost} scrap)`;
+}
+
+// ── Click ─────────────────────────────────────────────────────────────────────
+canvas.addEventListener('click', e=>{
+  if(G.gameOver) return;
+  const rect=canvas.getBoundingClientRect();
+  const sx=W/rect.width, sy=H/rect.height;
+  const mx=(e.clientX-rect.left)*sx, my=(e.clientY-rect.top)*sy;
+  if(mx>=BOARD_W||my>=BOARD_H) return;
+  if(G.showBuild){ handleBuildClick(mx,my); return; }
+
+  const col=Math.max(0,Math.min(NODES-1,Math.round((mx-MARGIN)/SPACE)));
+  const row=Math.max(0,Math.min(NODES-1,Math.round((my-MARGIN)/SPACE)));
+  const cur=G.turn;
+
+  const ownList   = G.ships.filter(s=>s.alive()&&s.row===row&&s.col===col&&s.player===cur);
+  const baseList  = basesAt(row,col);
+  const enemyList = G.ships.filter(s=>s.alive()&&s.row===row&&s.col===col&&s.player===3-cur);
+
+  // Clicking own ships or bases (when no enemy there)
+  if(ownList.length || (baseList.length && !enemyList.length)){
+    const combined = [...ownList, ...baseList];
+    const prev=ownShip();
+    if(prev&&prev.row===row&&prev.col===col){
+      clearOwnSel(); G.msg=`Player ${cur}'s turn.`;
+    } else {
+      // Prefer own ship over base; if only base, show base
+      selectOwn(ownList[0] || baseList[0]);
+    }
+    return;
+  }
+
+  if(enemyList.length||baseList.length){
+    const combined=[...enemyList,...baseList];
+    const prev=enemyShip();
+    if(prev&&prev.row===row&&prev.col===col){
+      clearEnemySel(); G.msg=`Player ${cur}'s turn.`;
+    } else {
+      selectEnemy(combined[0]);
+    }
+    return;
+  }
+
+  clearAllSel();
+  G.msg=`Player ${cur}'s turn — click a ship to select.`;
+});
+
+function handleBuildClick(mx,my){
+  const mw=380,mh=170,bx=(BOARD_W-mw)/2,by=(BOARD_H-mh)/2;
+  if(mx<bx||mx>bx+mw||my<by||my>by+mh){ G.showBuild=false; return; }
+  BUYABLE.forEach((kind,i)=>{
+    const xi=bx+18+i*192,yi=by+50;
+    if(mx>=xi&&mx<=xi+170&&my>=yi&&my<=yi+96) doBuild(kind);
+  });
+}
+
+// ── Keyboard ──────────────────────────────────────────────────────────────────
+document.addEventListener('keydown', e=>{
+  if(G.gameOver){ if(e.key==='r'||e.key==='R') newGame(); return; }
+
+  if(e.key==='Escape'){
+    G.showBuild=false; G.soloMode=false; clearAllSel();
+    G.msg=`Player ${G.turn}'s turn.`; return;
+  }
+  if(e.key==='x'||e.key==='X'){ e.preventDefault(); clearAllSel(); endTurn(); return; }
+  if(e.key==='r'||e.key==='R'){ if(turnSnapshot) restoreG(turnSnapshot); return; }
+
+  if(G.showBuild){
+    const map={'1':0,'2':1};
+    if(e.key in map) doBuild(BUYABLE[map[e.key]]);
+    if(e.key==='Escape') G.showBuild=false;
+    return;
+  }
+
+  const own=ownShip();
+
+  // G — toggle solo-move mode
+  if(e.key==='g'||e.key==='G'){
+    if(!own||own.isBase()){ G.msg="Select a ship first."; return; }
+    G.soloMode=!G.soloMode;
+    G.msg=G.soloMode
+      ? `Solo mode ON — WASD moves only ${own.name}.`
+      : `Solo mode OFF — WASD moves whole fleet.`;
+    return;
+  }
+
+  // M — cycle own selection (own ships + bases at node)
+  if(e.key==='m'||e.key==='M'){
+    if(!own){ G.msg="Select a ship first."; return; }
+    const list=ownOrBaseAtNode(own.row,own.col);
+    if(list.length<=1){ G.msg="Only one ship/base at this node."; return; }
+    const idx=list.findIndex(s=>s.id===G.selectedId);
+    selectOwn(list[(idx+1)%list.length]);
+    return;
+  }
+
+  // N — cycle enemy selection (enemy ships + bases at node)
+  if(e.key==='n'||e.key==='N'){
+    const en=enemyShip();
+    if(!en){ G.msg="Target an enemy first."; return; }
+    const list=enemyOrBaseAtNode(en.row,en.col);
+    if(list.length<=1){ G.msg="Only one target at that node."; return; }
+    const idx=list.findIndex(s=>s.id===G.enemySelId);
+    selectEnemy(list[(idx+1)%list.length]);
+    return;
+  }
+
+  if(e.key==='f'||e.key==='F'){ doFire(); return; }
+
+  // WASD / arrow movement ────────────────────────────────────────────────────
+  const DIRS = {
+    w:[-1,0],W:[-1,0],ArrowUp:[-1,0],
+    s:[ 1,0],S:[ 1,0],ArrowDown:[ 1,0],
+    a:[0,-1],A:[0,-1],ArrowLeft:[0,-1],
+    d:[0, 1],D:[0, 1],ArrowRight:[0, 1],
+  };
+  if(e.key in DIRS){
+    e.preventDefault();
+    if(!own){ G.msg="Select a ship first (click it)."; return; }
+    if(own.isBase()){ G.msg="Bases can't move."; return; }
+
+    const [dr,dc]=DIRS[e.key];
+    const nr=own.row+dr, nc=own.col+dc;
+
+    if(!inBounds(nr,nc)){ G.msg="Can't move off the board."; return; }
+
+    // Allow return-to-prev regardless of hasMoved status
+    const isReturn = own.hasMoved && nr===own.prevRow && nc===own.prevCol;
+    if(isReturn){ doReturnMove(own, G.soloMode); return; }
+
+    // Normal move
+    if(own.hasMoved){ G.msg="This ship already moved this turn. Return to origin to undo."; return; }
+    const range=fleetMoveRange(own.row,own.col,G.turn);
+    if(range===0 && !G.soloMode){ G.msg="Fleet can't move — no moveRange. Press [G] for solo or pair with a Destroyer."; return; }
+    if(own.moveRange===0 && G.soloMode){ G.msg=`${own.name} has no moveRange (even solo).`; return; }
+    const enemy=G.ships.find(s=>s.alive()&&s.row===nr&&s.col===nc&&s.player===3-G.turn);
+    if(enemy){ G.msg="Blocked by an enemy ship."; return; }
+
+    doMoveShip(own,nr,nc,G.soloMode);
+    return;
+  }
+
+  // B — open build menu
+  if((e.key==='b'||e.key==='B')&&own&&!own.isBase()){
+    const p=planetAt(own.row,own.col);
+    if(p&&p.owner===G.turn){ G.buildPlanet=p; G.showBuild=true; G.msg="Build (1-2) or ESC."; }
+    else G.msg="Move a ship onto your planet to build.";
+    return;
+  }
+});
+
+// ── Draw helpers ──────────────────────────────────────────────────────────────
+function drawStars(){
+  stars.forEach(s=>{
+    ctx.globalAlpha=s.a; ctx.fillStyle='#7888bb';
+    ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,Math.PI*2); ctx.fill();
+  });
+  ctx.globalAlpha=1;
+}
+
+function drawGrid(){
+  ctx.fillStyle=C.board; ctx.fillRect(0,0,BOARD_W,BOARD_H);
+  ctx.strokeStyle=C.gridLine; ctx.lineWidth=1;
+  for(let r=0;r<NODES;r++){ ctx.beginPath(); ctx.moveTo(nx(0),ny(r)); ctx.lineTo(nx(NODES-1),ny(r)); ctx.stroke(); }
+  for(let c=0;c<NODES;c++){ ctx.beginPath(); ctx.moveTo(nx(c),ny(0)); ctx.lineTo(nx(c),ny(NODES-1)); ctx.stroke(); }
+}
+
+function drawPlanet(p){
+  const x=nx(p.col),y=ny(p.row);
+  // Subtle glow ring only — base ship drawn over it
+  ctx.strokeStyle=p.owner===1?C.baseP1:p.owner===2?C.baseP2:'#303858';
+  ctx.lineWidth=1;
+  ctx.beginPath(); ctx.arc(x,y,15,0,Math.PI*2); ctx.stroke();
+}
+
+function drawShipOnBoard(s, xOff=0, yOff=0){
+  const x=nx(s.col)+xOff, y=ny(s.row)+yOff;
+  const sz=SHIP_SZ[s.kind];
+  const col=s.player===1?C.p1:s.player===2?C.p2:C.base;
+  const faded=s.exhausted();
+  const dc=faded?C.dim:col;
+
+  if(s.isBase()){
+    // Diamond shape for bases
+    ctx.beginPath();
+    ctx.moveTo(x,y-sz); ctx.lineTo(x+sz,y); ctx.lineTo(x,y+sz); ctx.lineTo(x-sz,y); ctx.closePath();
+    ctx.fillStyle='#0a0e22'; ctx.fill();
+    ctx.strokeStyle=dc; ctx.lineWidth=1.4; ctx.stroke();
+    ctx.fillStyle=dc; ctx.font='bold 7px Segoe UI';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText('BA',x,y);
+  } else {
+    const bg=faded?'#080c18':(s.player===1?'#00182e':'#1c0404');
+    ctx.fillStyle=bg; ctx.fillRect(x-sz,y-sz,sz*2,sz*2);
+    ctx.strokeStyle=dc; ctx.lineWidth=1.8; ctx.strokeRect(x-sz,y-sz,sz*2,sz*2);
+    ctx.fillStyle=dc; ctx.font=`bold ${sz<12?8:10}px Segoe UI`;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(s.sym,x,y);
+  }
+
+  // Selection ring
+  if(s.isSelected||s.isEnemySelected){
+    ctx.strokeStyle=C.selWhite; ctx.lineWidth=2;
+    const r=sz+7;
+    if(s.isBase()){
+      // Diamond ring
+      ctx.beginPath();
+      ctx.moveTo(x,y-r); ctx.lineTo(x+r,y); ctx.lineTo(x,y+r); ctx.lineTo(x-r,y); ctx.closePath();
+      ctx.stroke();
+    } else {
+      ctx.strokeRect(x-r,y-r,r*2,r*2);
+    }
+  }
+}
+
+function stackOffsets(n){
+  if(n===1) return [[0,0]];
+  if(n===2) return [[-5,-5],[5,5]];
+  const out=[];
+  for(let i=0;i<n;i++){
+    const a=(i/n)*Math.PI*2;
+    out.push([Math.round(Math.cos(a)*8),Math.round(Math.sin(a)*8)]);
+  }
+  return out;
+}
+
+function drawAllShips(){
+  const nodeMap=new Map();
+  G.ships.forEach(s=>{
+    if(!s.alive()) return;
+    const k=`${s.row},${s.col}`;
+    if(!nodeMap.has(k)) nodeMap.set(k,[]);
+    nodeMap.get(k).push(s);
+  });
+  nodeMap.forEach(arr=>{
+    // Draw bases first (underneath)
+    const bases=arr.filter(s=>s.isBase());
+    const ships=arr.filter(s=>!s.isBase());
+    const combined=[...bases,...ships];
+    const offsets=stackOffsets(combined.length);
+    combined.forEach((s,i)=>drawShipOnBoard(s,offsets[i][0],offsets[i][1]));
+    if(combined.length>1){
+      const x=nx(combined[0].col), y=ny(combined[0].row);
+      ctx.fillStyle=C.base; ctx.font='bold 8px Segoe UI';
+      ctx.textAlign='left'; ctx.textBaseline='top';
+      ctx.fillText('×'+combined.length, x+SHIP_SZ[combined[0].kind]+3, y-SHIP_SZ[combined[0].kind]-2);
+    }
+  });
+}
+
+function drawMoveDots(){
+  G.moveCells.forEach(([r,c])=>{
+    ctx.fillStyle=C.moveDot;
+    ctx.beginPath(); ctx.arc(nx(c),ny(r),6,0,Math.PI*2); ctx.fill();
+  });
+}
+
+// ── Sidebar ───────────────────────────────────────────────────────────────────
+function shipColor(s){ return s.player===1?C.p1:s.player===2?C.p2:C.base; }
+
+function drawShipPreview(ship, cx, cy){
+  const col=shipColor(ship);
+  if(ship.isBase()){
+    const sz=28;
+    ctx.beginPath();
+    ctx.moveTo(cx,cy-sz); ctx.lineTo(cx+sz,cy); ctx.lineTo(cx,cy+sz); ctx.lineTo(cx-sz,cy); ctx.closePath();
+    ctx.fillStyle='#0c1020'; ctx.fill();
+    ctx.strokeStyle=col; ctx.lineWidth=2; ctx.stroke();
+    ctx.strokeStyle=col+'55'; ctx.lineWidth=1;
+    const si=sz-6;
+    ctx.beginPath();
+    ctx.moveTo(cx,cy-si); ctx.lineTo(cx+si,cy); ctx.lineTo(cx,cy+si); ctx.lineTo(cx-si,cy); ctx.closePath();
+    ctx.stroke();
+    ctx.fillStyle=col; ctx.font='bold 11px Segoe UI';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText('BA',cx,cy);
+  } else {
+    const sz=ship.kind==='cruiser'?36:20;
+    const bg=ship.player===1?'#001830':ship.player===2?'#1a0404':'#101828';
+    ctx.fillStyle=bg; ctx.fillRect(cx-sz,cy-sz,sz*2,sz*2);
+    ctx.strokeStyle=col; ctx.lineWidth=2; ctx.strokeRect(cx-sz,cy-sz,sz*2,sz*2);
+    ctx.strokeStyle=col+'44'; ctx.lineWidth=1;
+    ctx.strokeRect(cx-sz+4,cy-sz+4,(sz-4)*2,(sz-4)*2);
+    ctx.fillStyle=col; ctx.font=`bold ${sz>30?16:11}px Segoe UI`;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(ship.sym,cx,cy);
+  }
+}
+
+function drawSidebarCard(ship, startY, label){
+  const sx=BOARD_W, cx=sx+SIDEBAR/2;
+  let y=startY;
+  ctx.fillStyle=C.dimText; ctx.font='bold 10px Segoe UI';
+  ctx.textAlign='center'; ctx.textBaseline='top';
+  ctx.fillText(label, cx, y); y+=18;
+
+  if(!ship){
+    ctx.fillStyle=C.dim; ctx.font='11px Segoe UI';
+    ctx.textAlign='center'; ctx.fillText('—', cx, y+4);
+    return y+28;
+  }
+
+  const col=shipColor(ship);
+  drawShipPreview(ship, cx, y+40); y+=88;
+
+  ctx.fillStyle=col; ctx.font='bold 14px Segoe UI';
+  ctx.textAlign='center'; ctx.textBaseline='top';
+  ctx.fillText(ship.name, cx, y); y+=18;
+
+  if(!ship.isBase()){
+    const fleet=fleetAt(ship.row,ship.col,ship.player);
+    if(fleet.length>1){ ctx.fillStyle=C.gold; ctx.font='11px Segoe UI'; ctx.fillText(`Fleet ×${fleet.length}`,cx,y); y+=15; }
+    if(G.soloMode&&ship.isSelected){ ctx.fillStyle=C.gold; ctx.font='bold 10px Segoe UI'; ctx.fillText('SOLO MODE',cx,y); y+=14; }
+  }
+  y+=4;
+
+  const stats=ship.isBase()
+    ? [['Move',0],['HP',0],['Dmg',0],['Shots',0],['Range',0]]
+    : [['HP',`${ship.hp}/${ship.maxHp}`],['Move',ship.moveRange],
+       ['Damage',ship.dmg],['Shots',`${ship.shotsPerTurn-ship.shotsUsed}/${ship.shotsPerTurn}`],
+       ['Range',ship.rng],['Cost',ship.cost]];
+
+  stats.forEach(([lbl,val])=>{
+    ctx.font='11px Segoe UI'; ctx.textAlign='left';
+    ctx.fillStyle=C.dimText; ctx.fillText(lbl, sx+14, y);
+    ctx.fillStyle=C.white; ctx.textAlign='right';
+    ctx.fillText(val, sx+SIDEBAR-14, y);
+    y+=16;
+  });
+
+  // HP bar (only for non-base ships with hp > 0)
+  if(!ship.isBase()&&ship.maxHp>0){
+    y+=3;
+    const bw=SIDEBAR-28,bh=4,bx=sx+14;
+    ctx.fillStyle='#0a0810'; ctx.fillRect(bx,y,bw,bh);
+    const frac=ship.hp/ship.maxHp;
+    ctx.fillStyle=frac>0.5?C.hpFull:frac>0.25?C.hpMid:C.hpLow;
+    ctx.fillRect(bx,y,Math.round(bw*frac),bh);
+    y+=10;
+  }
+  return y+6;
+}
+
+function drawSidebar(){
+  const sx=BOARD_W;
+  ctx.fillStyle=C.sidebarBg; ctx.fillRect(sx,0,SIDEBAR,BOARD_H);
+  ctx.strokeStyle=C.sidebarDiv; ctx.lineWidth=1.5;
+  ctx.beginPath(); ctx.moveTo(sx,0); ctx.lineTo(sx,BOARD_H); ctx.stroke();
+
+  let y=12;
+  y=drawSidebarCard(ownShip(), y, 'SELECTED');
+  y+=6;
+  ctx.strokeStyle=C.sidebarDiv; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(sx+10,y); ctx.lineTo(sx+SIDEBAR-10,y); ctx.stroke();
+  y+=8;
+  drawSidebarCard(enemyShip(), y, 'TARGET');
+
+  // Key legend
+  const ky=BOARD_H-116;
+  ctx.strokeStyle=C.sidebarDiv; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(sx+10,ky); ctx.lineTo(sx+SIDEBAR-10,ky); ctx.stroke();
+  const keys=[['WASD','Move fleet'],['G','Solo move'],['F','Fire'],
+               ['M','Cycle own'],['N','Cycle enemy'],['B','Build'],
+               ['X','End turn'],['R','Undo turn']];
+  ctx.font='10px Segoe UI'; ctx.textBaseline='top';
+  keys.forEach(([k,desc],i)=>{
+    const ry=ky+6+i*13;
+    ctx.fillStyle=C.p1; ctx.textAlign='left'; ctx.fillText(`[${k}]`,sx+10,ry);
+    ctx.fillStyle=C.dimText; ctx.textAlign='left'; ctx.fillText(desc,sx+56,ry);
+  });
+}
+
+// ── Panel ─────────────────────────────────────────────────────────────────────
+function drawPanel(){
+  const py=BOARD_H;
+  ctx.fillStyle=C.panelBg; ctx.fillRect(0,py,W,PANEL);
+  ctx.strokeStyle=C.panelLine; ctx.lineWidth=1.5;
+  ctx.beginPath(); ctx.moveTo(0,py); ctx.lineTo(W,py); ctx.stroke();
+
+  const p1c=G.turn===1?C.p1:C.dimText, p2c=G.turn===2?C.p2:C.dimText;
+  ctx.textBaseline='top';
+  ctx.font='bold 14px Segoe UI'; ctx.textAlign='left'; ctx.fillStyle=p1c;
+  ctx.fillText('PLAYER 1',12,py+8);
+  ctx.font='12px Segoe UI'; ctx.fillStyle=C.gold;
+  ctx.fillText(`Scrap: ${G.scrap[1]}`,12,py+26);
+
+  ctx.font='bold 14px Segoe UI'; ctx.textAlign='right'; ctx.fillStyle=p2c;
+  ctx.fillText('PLAYER 2',W-12,py+8);
+  ctx.font='12px Segoe UI'; ctx.fillStyle=C.gold;
+  ctx.fillText(`Scrap: ${G.scrap[2]}`,W-12,py+26);
+
+  ctx.font='bold 11px Segoe UI'; ctx.fillStyle=C.dimText; ctx.textAlign='center';
+  ctx.fillText(`Turn ${G.turnNum}`, BOARD_W/2, py+6);
+  ctx.font='bold 13px Segoe UI'; ctx.fillStyle=C.white;
+  ctx.fillText(G.msg, BOARD_W/2, py+26);
+
+  // Solo mode indicator
+  if(G.soloMode){
+    ctx.font='bold 11px Segoe UI'; ctx.fillStyle=C.gold;
+    ctx.fillText('SOLO MOVE MODE (press G to cancel)', BOARD_W/2, py+50);
+  }
+
+  // Coordinates
+  ctx.font='9px Segoe UI'; ctx.fillStyle='rgba(40,55,100,0.9)';
+  for(let c=0;c<NODES;c++){
+    ctx.textAlign='center'; ctx.textBaseline='bottom';
+    ctx.fillText(colLabel(c),nx(c),ny(0)-5);
+  }
+  for(let r=0;r<NODES;r++){
+    ctx.textAlign='right'; ctx.textBaseline='middle';
+    ctx.fillText(NODES-r,nx(0)-5,ny(r));
+  }
+}
+
+// ── Build menu ────────────────────────────────────────────────────────────────
+function drawBuildMenu(){
+  const mw=380,mh=170,bx=(BOARD_W-mw)/2,by=(BOARD_H-mh)/2;
+  ctx.fillStyle='rgba(4,6,18,0.97)';
+  ctx.strokeStyle=C.gold; ctx.lineWidth=2;
+  roundRect(ctx,bx,by,mw,mh,10); ctx.fill(); ctx.stroke();
+  ctx.font='bold 14px Segoe UI'; ctx.fillStyle=C.gold;
+  ctx.textAlign='center'; ctx.textBaseline='top';
+  ctx.fillText(`BUILD SHIP   (Scrap: ${G.scrap[G.turn]})`,bx+mw/2,by+12);
+  BUYABLE.forEach((kind,i)=>{
+    const d=SHIP_DEFS[kind],aff=G.scrap[G.turn]>=d.cost;
+    const xi=bx+16+i*190,yi=by+48;
+    ctx.strokeStyle=aff?C.p1:C.dim; ctx.lineWidth=1.5;
+    roundRect(ctx,xi,yi,168,98,6);
+    ctx.fillStyle=aff?'rgba(0,24,52,0.95)':'rgba(8,10,20,0.95)';
+    ctx.fill(); ctx.stroke();
+    ctx.font='bold 13px Segoe UI'; ctx.fillStyle=aff?C.white:C.dim;
+    ctx.textAlign='left'; ctx.textBaseline='top';
+    ctx.fillText(`[${i+1}]  ${d.name}`,xi+10,yi+8);
+    ctx.font='11px Segoe UI';
+    [`HP:${d.hp}  Move:${d.move}`,`Dmg:${d.dmg}  Shots:${d.shots}  Rng:${d.rng}`,`Cost: ${d.cost} scrap`].forEach((ln,li)=>{
+      ctx.fillStyle=li===2?(aff?C.gold:C.dim):(aff?C.white:C.dim);
+      ctx.fillText(ln,xi+10,yi+30+li*18);
+    });
+  });
+  ctx.font='10px Segoe UI'; ctx.fillStyle=C.dimText; ctx.textAlign='center';
+  ctx.fillText('ESC or click outside to cancel',bx+mw/2,by+mh-14);
+}
+
+function roundRect(ctx,x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.arcTo(x+w,y,x+w,y+r,r);
+  ctx.lineTo(x+w,y+h-r); ctx.arcTo(x+w,y+h,x+w-r,y+h,r);
+  ctx.lineTo(x+r,y+h); ctx.arcTo(x,y+h,x,y+h-r,r);
+  ctx.lineTo(x,y+r); ctx.arcTo(x,y,x+r,y,r);
+  ctx.closePath();
+}
+
+function drawGameOver(){
+  ctx.fillStyle='rgba(0,0,0,0.84)'; ctx.fillRect(0,0,W,H);
+  const col=G.gameOver===1?C.p1:C.p2;
+  ctx.font='bold 36px Segoe UI'; ctx.fillStyle=col;
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText(`PLAYER ${G.gameOver} WINS!`,BOARD_W/2,H/2-30);
+  ctx.font='18px Segoe UI'; ctx.fillStyle=C.white;
+  ctx.fillText('All enemy ships destroyed!',BOARD_W/2,H/2+10);
+  ctx.font='13px Segoe UI'; ctx.fillStyle=C.dimText;
+  ctx.fillText('Press  R  to play again',BOARD_W/2,H/2+44);
+}
+
+// ── Main loop ─────────────────────────────────────────────────────────────────
+newGame();
+
+function loop(){
+  ctx.clearRect(0,0,W,H);
+  ctx.fillStyle=C.bg; ctx.fillRect(0,0,W,H);
+  drawStars();
+  drawGrid();
+  G.planets.forEach(drawPlanet);
+  drawMoveDots();
+  drawAllShips();
+  drawSidebar();
+  drawPanel();
+  if(G.showBuild) drawBuildMenu();
+  if(G.gameOver)  drawGameOver();
+  requestAnimationFrame(loop);
+}
+loop();
+
+function resize(){
+  const s=Math.min(window.innerWidth/W, window.innerHeight/H);
+  canvas.style.width=Math.floor(W*s)+'px';
+  canvas.style.height=Math.floor(H*s)+'px';
+}
+window.addEventListener('resize',resize);
+resize();
+</script>
+</body>
+</html>
