@@ -1,0 +1,1204 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<title>StarFleet Command</title>
+<style>
+  * { margin:0; padding:0; box-sizing:border-box; }
+  body { background:#06081a; display:flex; align-items:center; justify-content:center;
+         height:100vh; overflow:hidden; font-family:'Segoe UI',sans-serif; }
+  canvas { display:block; cursor:crosshair; }
+</style>
+</head>
+<body>
+  <script type="module">
+    // Import the functions you need from the SDKs you need
+    import { initializeApp } from "https://www.gstatic.com/firebasejs/12.12.0/firebase-app.js";
+    import { getAnalytics } from "https://www.gstatic.com/firebasejs/12.12.0/firebase-analytics.js";
+    // TODO: Add SDKs for Firebase products that you want to use
+    // https://firebase.google.com/docs/web/setup#available-libraries
+  
+    // Your web app's Firebase configuration
+    // For Firebase JS SDK v7.20.0 and later, measurementId is optional
+    const firebaseConfig = {
+      apiKey: "AIzaSyDIbf2rRNkO_1sDhCwXZ7tYdkzG0Zoo4z8",
+      authDomain: "starfleet-affc2.firebaseapp.com",
+      projectId: "starfleet-affc2",
+      storageBucket: "starfleet-affc2.firebasestorage.app",
+      messagingSenderId: "291452619815",
+      appId: "1:291452619815:web:d388cd17a0cec4b5301202",
+      measurementId: "G-QMYKWVP9KT"
+    };
+  
+    // Initialize Firebase
+    const app = initializeApp(firebaseConfig);
+    const analytics = getAnalytics(app);
+  </script>
+<canvas id="c"></canvas>
+<script>
+// ┌─────────────────────────────────────────────────────────────────────────────┐
+// │  TABLE OF CONTENTS                                                          │
+// │  §1  Canvas Setup & Board Dimensions                                        │
+// │  §2  Color Palette                                                          │
+// │  §3  Ship/Base Definitions & Build List                                     │
+// │  §4  Background Stars                                                       │
+// │  §5  Utility Functions                                                      │
+// │  §6  Ship Class (bases included)                                            │
+// │  §7  Node / Fleet Query Helpers                                             │
+// │  §8  Hyperdrive Cell Calculation                                            │
+// │  §9  Save / Restore                                                         │
+// │  §10 Game State & New Game                                                  │
+// │  §11 Selection Helpers                                                      │
+// │  §12 End Turn                                                               │
+// │  §13 Movement (move + undo)                                                 │
+// │  §14 Combat — Normal Fire                                                   │
+// │  §15 Combat — Aircraft Dogfight                                             │
+// │  §16 Build System (per-base scrap)                                          │
+// │  §17 Click Handler                                                          │
+// │  §18 Keyboard Handler                                                       │
+// │  §19 Draw — Stars & Grid                                                    │
+// │  §20 Draw — Ships on Board                                                  │
+// │  §21 Draw — Move / Dogfight Dots                                            │
+// │  §22 Draw — Sidebar                                                         │
+// │  §23 Draw — Bottom Panel                                                    │
+// │  §24 Draw — Build Menu                                                      │
+// │  §25 Draw — Game Over Overlay                                               │
+// │  §26 Main Loop & Resize                                                     │
+// └─────────────────────────────────────────────────────────────────────────────┘
+
+const canvas = document.getElementById('c');
+const ctx    = canvas.getContext('2d');
+
+// §1 ── Canvas Setup & Board Dimensions ────────────────────────────────────────
+const NODES   = 12;
+const SPACE   = 56;
+const MARGIN  = 38;
+const BOARD_W = MARGIN * 2 + (NODES - 1) * SPACE;
+const BOARD_H = MARGIN * 2 + (NODES - 1) * SPACE;
+const SIDEBAR = 210;
+const PANEL   = 80;
+const W       = BOARD_W + SIDEBAR;
+const H       = BOARD_H + PANEL;
+canvas.width = W; canvas.height = H;
+
+function nx(c){ return MARGIN + c * SPACE; }
+function ny(r){ return MARGIN + r * SPACE; }
+
+// §2 ── Color Palette ──────────────────────────────────────────────────────────
+const C = {
+  bg:        '#06081a',
+  board:     '#080e24',
+  gridLine:  '#1a2448',
+  sidebarBg: '#05070f',
+  sidebarDiv:'#141c38',
+  p1:        '#00b4ff',
+  p2:        '#ff4a3c',
+  base:      '#8899cc',
+  dim:       '#2a3450',
+  dimText:   '#4a5880',
+  gold:      '#ffc832',
+  white:     '#e8eeff',
+  selWhite:  '#ffffff',
+  panelBg:   '#05070f',
+  panelLine: '#141c38',
+  moveDot:   'rgba(0,240,100,0.82)',
+  dogDot:    'rgba(255,120,0,0.90)',
+  hpFull:    '#3cd45a',
+  hpMid:     '#e0a020',
+  hpLow:     '#e03030',
+  fighter:   '#c8d8f0',
+  bomber:    '#44556a',
+};
+
+// §3 ── Ship/Base Definitions & Build List ─────────────────────────────────────
+// Bases and planets are the same thing: base ships sitting on planet nodes.
+//   hp=2, no movement, hold scrap locally, can be attacked and destroyed.
+// Corvette:    0.5 hp, 2 move, rng 1 — fast scout, 1 aircraft
+// LtCruiser:   3 hp,   2 move, rng 0 — mobile brawler, 2 aircraft
+// Cruiser:     6 hp,   0 move, rng 0 — heavy platform, 4 aircraft
+// Destroyer:   1 hp,   1 move, rng 1 — standard, 2 aircraft
+// Aircraft:    fighter (1 scrap) / bomber (2 scrap), add to any ship with capacity
+const SHIP_SZ = { cruiser:16, ltcruiser:13, destroyer:9, corvette:7, base:10 };
+
+const SHIP_DEFS = {
+  cruiser:   { name:'Cruiser',    cost:2, hp:6,   move:0, dmg:2, shots:1, rng:0, sym:'CR', maxAircraft:4 },
+  ltcruiser: { name:'Lt.Cruiser', cost:2, hp:3,   move:2, dmg:1, shots:1, rng:0, sym:'LC', maxAircraft:2 },
+  destroyer: { name:'Destroyer',  cost:1, hp:1,   move:1, dmg:1, shots:1, rng:1, sym:'DE', maxAircraft:2 },
+  corvette:  { name:'Corvette',   cost:1, hp:0.5, move:2, dmg:1, shots:1, rng:1, sym:'CV', maxAircraft:1 },
+  base:      { name:'Base',       cost:0, hp:2,   move:0, dmg:0, shots:0, rng:0, sym:'BA', maxAircraft:0 },
+  fighter:   { name:'Fighter',    cost:1, hp:0,   move:0, dmg:0, shots:0, rng:0, sym:'FI', item:true },
+  bomber:    { name:'Bomber',     cost:2, hp:0,   move:0, dmg:0, shots:0, rng:0, sym:'BO', item:true },
+};
+
+// Keys 1-4 build ships; 5-6 add aircraft to a ship at this base.
+const BUYABLE    = ['cruiser','ltcruiser','destroyer','corvette','fighter','bomber'];
+const SHIP_ITEMS = ['fighter','bomber'];
+
+// Fixed planet node positions (where base ships are placed at game start).
+const PLANET_POS = [
+  [1,2],[1,9],[2,5],[3,1],[3,10],[4,4],[4,7],
+  [5,5],[6,6],[7,4],[7,7],[8,2],[8,9],[9,5],[10,2],[10,9],
+];
+
+// §4 ── Background Stars ───────────────────────────────────────────────────────
+const stars = [];
+for(let i=0;i<150;i++) stars.push({
+  x:Math.random()*BOARD_W, y:Math.random()*BOARD_H,
+  r:Math.random()<0.6?0.8:1.5, a:0.2+Math.random()*0.55,
+});
+
+// §5 ── Utility Functions ──────────────────────────────────────────────────────
+let _sid = 0;
+function uid(){ return ++_sid; }
+function manhattan(r1,c1,r2,c2){ return Math.abs(r1-r2)+Math.abs(c1-c2); }
+function inBounds(r,c){ return r>=0&&r<NODES&&c>=0&&c<NODES; }
+function colLabel(c){ return String.fromCharCode(65+c); }
+
+// §6 ── Ship Class ─────────────────────────────────────────────────────────────
+// Bases ARE planets: they live on PLANET_POS nodes, have hp=2, hold their own scrap.
+// All ships (including bases) share a unified Ship class.
+class Ship {
+  constructor(kind, player, row, col){
+    this.id              = uid();
+    this.kind            = kind;
+    this.player          = player;
+    this.row             = row;
+    this.col             = col;
+    const d              = SHIP_DEFS[kind];
+    this.name            = d.name;   this.sym = d.sym;
+    this.cost            = d.cost;
+    this.maxHp           = d.hp;     this.hp  = d.hp;
+    this.moveRange       = d.move;
+    this.movesLeft       = d.move;
+    this.dmg             = d.dmg;
+    this.shotsPerTurn    = d.shots;  this.shotsUsed = 0;
+    this.rng             = d.rng;
+    this.hasMoved        = false;
+    this.prevRow         = null;
+    this.prevCol         = null;
+    this.isSelected      = false;
+    this.isEnemySelected = false;
+
+    // Hyperdrive
+    this.charged         = false;
+    this.isHyperdriving  = false;
+    this.chargeStartRow  = null;
+    this.chargeStartCol  = null;
+    this.hyperDir        = null;
+
+    // Aircraft (all non-base ships can carry aircraft up to maxAircraft)
+    this.maxAircraft  = d.maxAircraft || 0;
+    this.numFighters  = 0;
+    this.numBombers   = 0;
+    this.dogfightUsed = false;
+
+    // Base-only: local scrap pool (bases hold their own scrap; players use it when present)
+    this.scrap = (kind === 'base') ? 2 : 0;
+  }
+
+  isBase(){ return this.kind === 'base'; }
+  alive(){ return this.hp > 0; }   // bases can now be destroyed
+  canMove(){  return !this.isBase() && this.movesLeft > 0; }
+  canFire(){  return !this.isBase() && this.shotsUsed < this.shotsPerTurn; }
+  exhausted(){ return !this.isBase() && !this.canMove() && !this.canFire(); }
+  totalAircraft(){ return this.numFighters + this.numBombers; }
+}
+
+// §7 ── Node / Fleet Query Helpers ────────────────────────────────────────────
+function allAt(r,c){ return G.ships.filter(s=>s.alive()&&s.row===r&&s.col===c); }
+function fleetAt(r,c,pl){ return G.ships.filter(s=>s.alive()&&s.row===r&&s.col===c&&s.player===pl); }
+function basesAt(r,c){ return G.ships.filter(s=>s.alive()&&s.isBase()&&s.row===r&&s.col===c); }
+
+// Highest movesLeft among own ships (non-base) at a node
+function fleetMoveRange(r,c,player){
+  const f=G.ships.filter(s=>s.alive()&&!s.isBase()&&s.row===r&&s.col===c&&s.player===player);
+  return f.length ? Math.max(...f.map(s=>s.movesLeft)) : 0;
+}
+
+// BFS: all cells reachable by a fleet this turn.
+// Ships and enemies can share cells. Movement is not blocked by other ships.
+function fleetReachableCells(fr, fc, player) {
+    const range = fleetMoveRange(fr, fc, player);
+    if (range === 0) return [];
+    const key = (r, c) => r * 20 + c;
+    const vis = new Set([key(fr, fc)]);
+    const q = [[fr, fc, 0]];
+    const dest = [];
+    while (q.length) {
+        const [r, c, d] = q.shift();
+        if (d >= range) continue;
+        for (const [dr, dc] of [[-1, 0], [1, 0], [0, -1], [0, 1]]) {
+            const nr = r + dr, nc = c + dc;
+            if (!inBounds(nr, nc) || vis.has(key(nr, nc))) continue;
+            // No blocking check is performed, allowing ships to move freely into occupied spaces.
+            vis.add(key(nr, nc));
+            dest.push([nr, nc]);
+            q.push([nr, nc, d + 1]);
+        }
+    }
+    return dest;
+}
+
+// §8 ── Hyperdrive Cell Calculation ───────────────────────────────────────────
+// Hyperdrive travels in straight lines. If it hits another ship, it stops in that space.
+function hyperdriveReachableCells(r, c, lockedDir, movesLeft) {
+    const limit = (movesLeft != null) ? movesLeft : 8;
+    const cells = [];
+    const dirs = lockedDir ? [lockedDir] : [[-1, 0], [1, 0], [0, -1], [0, 1]];
+    for (const [dr, dc] of dirs) {
+        let nr = r + dr, nc = c + dc, steps = 0;
+        while (inBounds(nr, nc) && steps < limit) {
+            // A hyperdriving ship can enter a cell with another ship.
+            cells.push([nr, nc]);
+            const isOccupied = G.ships.some(s => s.alive() && s.row === nr && s.col === nc);
+            // If the cell is occupied, the ship must stop. It cannot travel further in this direction.
+            if (isOccupied) {
+                break;
+            }
+            nr += dr; nc += dc; steps++;
+        }
+    }
+    return cells;
+}
+
+// §9 ── Save / Restore ────────────────────────────────────────────────────────
+function serializeG(){
+  return {
+    ships: G.ships.map(s=>({
+      id:s.id,kind:s.kind,player:s.player,row:s.row,col:s.col,
+      maxHp:s.maxHp,hp:s.hp,hasMoved:s.hasMoved,shotsUsed:s.shotsUsed,
+      prevRow:s.prevRow,prevCol:s.prevCol,movesLeft:s.movesLeft,
+      charged:s.charged,isHyperdriving:s.isHyperdriving,
+      chargeStartRow:s.chargeStartRow,chargeStartCol:s.chargeStartCol,
+      hyperDir:s.hyperDir,
+      numFighters:s.numFighters,numBombers:s.numBombers,dogfightUsed:s.dogfightUsed,
+      scrap:s.scrap,
+    })),
+    turn:G.turn,turnNum:G.turnNum,_sid,
+  };
+}
+function restoreG(snap){
+  G.ships=snap.ships.map(s=>{
+    const sh=new Ship(s.kind,s.player,s.row,s.col);
+    sh.id=s.id; sh.maxHp=s.maxHp; sh.hp=s.hp;
+    sh.hasMoved=s.hasMoved; sh.shotsUsed=s.shotsUsed;
+    sh.prevRow=s.prevRow; sh.prevCol=s.prevCol;
+    sh.movesLeft=s.movesLeft; sh.charged=s.charged;
+    sh.isHyperdriving=s.isHyperdriving;
+    sh.chargeStartRow=s.chargeStartRow; sh.chargeStartCol=s.chargeStartCol;
+    sh.hyperDir=s.hyperDir||null;
+    sh.numFighters=s.numFighters||0; sh.numBombers=s.numBombers||0;
+    sh.dogfightUsed=s.dogfightUsed||false;
+    sh.scrap=s.scrap||0;
+    return sh;
+  });
+  _sid=snap._sid; G.turn=snap.turn; G.turnNum=snap.turnNum;
+  G.selectedId=null; G.enemySelId=null; G.moveCells=[];
+  G.buildBase=null; G.showBuild=false; G.gameOver=null;
+  G.soloMode=false; G.dogfightMode=false; G.dogfightCells=[]; G.dogfightShipId=null;
+  G.msg=`Player ${G.turn}'s turn restored.`;
+}
+
+// §10 ── Game State & New Game ─────────────────────────────────────────────────
+let G={}, turnSnapshot=null;
+
+function newGame(){
+  _sid=0;
+  const ships=[];
+  // Place a neutral base at every planet position (hp=2, scrap=2)
+  PLANET_POS.forEach(([r,c])=>{ const b=new Ship('base',0,r,c); b.scrap=2; ships.push(b); });
+  // Player 1 starts at bottom planet nodes
+  ships.push(new Ship('cruiser',   1,10,2));
+  ships.push(new Ship('destroyer', 1,10,9));
+  ships.push(new Ship('destroyer', 1,9,5));
+  // Player 2 starts at top planet nodes
+  ships.push(new Ship('cruiser',   2,1,9));
+  ships.push(new Ship('destroyer', 2,1,2));
+  ships.push(new Ship('destroyer', 2,2,5));
+
+  G={ ships,turn:1,
+      selectedId:null,enemySelId:null,moveCells:[],
+      buildBase:null,showBuild:false,soloMode:false,
+      dogfightMode:false,dogfightCells:[],dogfightShipId:null,
+      msg:"Player 1's turn — click a ship to select.",gameOver:null,turnNum:1 };
+  turnSnapshot=serializeG();
+}
+
+// §11 ── Selection Helpers ─────────────────────────────────────────────────────
+function ownShip(){   return G.selectedId!=null ? G.ships.find(s=>s.id===G.selectedId)||null : null; }
+function enemyShip(){ return G.enemySelId!=null  ? G.ships.find(s=>s.id===G.enemySelId)||null : null; }
+
+function clearOwnSel(){
+  const s=ownShip(); if(s) s.isSelected=false;
+  G.selectedId=null; G.moveCells=[]; G.soloMode=false;
+  G.dogfightMode=false; G.dogfightCells=[]; G.dogfightShipId=null;
+}
+function clearEnemySel(){
+  const s=enemyShip(); if(s) s.isEnemySelected=false;
+  G.enemySelId=null;
+}
+function clearAllSel(){ clearOwnSel(); clearEnemySel(); }
+
+function ownOrNeutralAtNode(r,c){
+  return G.ships.filter(s=>s.alive()&&s.row===r&&s.col===c&&(s.player===G.turn||s.player===0));
+}
+function enemyAtNode(r,c){
+  return G.ships.filter(s=>s.alive()&&s.row===r&&s.col===c&&s.player===3-G.turn);
+}
+
+function selectOwn(ship){
+  clearAllSel(); // Clear both own and enemy selections
+  ship.isSelected=true; G.selectedId=ship.id;
+  if(!ship.isBase()){
+    G.moveCells=ship.isHyperdriving
+      ? hyperdriveReachableCells(ship.row,ship.col,ship.hyperDir,ship.movesLeft)
+      : fleetReachableCells(ship.row,ship.col,G.turn);
+  }
+  const fleet=fleetAt(ship.row,ship.col,G.turn);
+  const fleetAC=fleet.reduce((s,sh)=>s+sh.totalAircraft(),0);
+  const canLaunch=fleetAC>0&&!ship.dogfightUsed;
+  G.msg=`${ship.name} selected.`
+       +(G.moveCells.length?' WASD moves.':(ship.isBase()?' (Base — immobile.)':''))
+       +(ship.canFire()?' [F] Fire.':'')
+       +(canLaunch?' [L] Launch aircraft.':'')
+       +(ship.isBase()?` Base scrap: ${ship.scrap}.`:'');
+}
+
+function selectEnemy(ship){
+  clearEnemySel(); // Clear only enemy selection
+  ship.isEnemySelected=true; G.enemySelId=ship.id;
+  G.msg=`${ship.isBase()?'Enemy Base':'Enemy '+ship.name} targeted.`
+       +' Select your ship + [F] to fire.';
+}
+
+// §12 ── End Turn ──────────────────────────────────────────────────────────────
+// Scrap economy: bases produce 1 scrap every 2 turns (turnNum % 2 === 0).
+// Base ownership transfers when a non-base ship occupies the base's node.
+function endTurn(){
+  const cur=G.turn;
+  G.ships.forEach(s=>{
+    if(s.player===cur){
+      s.shotsUsed=0; s.dogfightUsed=false;
+      if(s.isHyperdriving){ s.charged=false; s.isHyperdriving=false; s.hyperDir=null; }
+    }
+    if(s.player===3-cur){
+      if(s.charged&&s.row===s.chargeStartRow&&s.col===s.chargeStartCol){
+        s.isHyperdriving=true; s.movesLeft=8; s.hyperDir=null;
+      } else {
+        s.charged=false; s.isHyperdriving=false; s.hyperDir=null; s.movesLeft=s.moveRange;
+      }
+      s.hasMoved=false; s.prevRow=null; s.prevCol=null;
+    }
+    s.isSelected=false; s.isEnemySelected=false;
+  });
+
+  // Base capture: a non-base ship standing on a base claims it
+  G.ships.filter(s=>s.alive()&&s.isBase()).forEach(base=>{
+    const occupants=G.ships.filter(s=>s.alive()&&!s.isBase()&&s.row===base.row&&s.col===base.col);
+    if(occupants.length>0) base.player=occupants[0].player;
+  });
+
+  G.turnNum++;
+
+  // Base scrap production: every 2 turns, each alive base earns 1 scrap
+  if(G.turnNum%2===0){
+    G.ships.filter(s=>s.alive()&&s.isBase()).forEach(b=>{ b.scrap+=1; });
+  }
+
+  G.turn=3-cur; G.selectedId=null; G.enemySelId=null;
+  G.moveCells=[]; G.buildBase=null; G.showBuild=false;
+  G.soloMode=false; G.dogfightMode=false; G.dogfightCells=[]; G.dogfightShipId=null;
+  G.msg=`Player ${G.turn}'s turn — click a ship to select.`;
+  for(const p of [1,2]){
+    if(!G.ships.some(s=>s.alive()&&!s.isBase()&&s.player===p)) G.gameOver=3-p;
+  }
+  turnSnapshot=serializeG();
+}
+
+// §13 ── Movement ──────────────────────────────────────────────────────────────
+// Co-occupation is allowed: ships can share cells with enemies.
+function doMoveShip(ship,tr,tc,soloOnly,lockedDir){
+  const ships=soloOnly?[ship]:fleetAt(ship.row,ship.col,G.turn).filter(s=>!s.isBase());
+  ships.forEach(s=>{
+    if(s.prevRow===null){ s.prevRow=s.row; s.prevCol=s.col; }
+    s.row=tr; s.col=tc; s.hasMoved=true;
+    s.movesLeft=Math.max(0,s.movesLeft-1);
+    if(s.isHyperdriving&&s.hyperDir===null&&lockedDir) s.hyperDir=lockedDir;
+  });
+  if(ship.isHyperdriving){
+    const ml=fleetMoveRange(tr,tc,G.turn);
+    G.moveCells=ml>0?hyperdriveReachableCells(tr,tc,ship.hyperDir,ml):[];
+  } else {
+    const range=fleetMoveRange(tr,tc,G.turn);
+    if(range>0) G.moveCells=fleetReachableCells(tr,tc,G.turn);
+    else { G.moveCells=[]; G.soloMode=false; }
+  }
+  G.msg=`${soloOnly?ship.name:'Fleet'} moved to ${colLabel(tc)}${NODES-tr}.`;
+}
+
+function doReturnMove(ship,soloOnly){
+  const tr=ship.prevRow, tc=ship.prevCol;
+  const ships=soloOnly?[ship]:fleetAt(ship.row,ship.col,G.turn).filter(s=>!s.isBase()&&s.prevRow===tr&&s.prevCol===tc);
+  ships.forEach(s=>{
+    s.row=tr; s.col=tc; s.hasMoved=false; s.prevRow=null; s.prevCol=null;
+    s.movesLeft=s.isHyperdriving?8:s.moveRange;
+    s.hyperDir=null;
+  });
+  G.moveCells=ship.isHyperdriving
+    ? hyperdriveReachableCells(tr,tc,null,8)
+    : fleetReachableCells(tr,tc,G.turn);
+  G.soloMode=false;
+  G.msg=`Move undone — returned to ${colLabel(tc)}${NODES-tr}.`;
+  return true;
+}
+
+// §14 ── Combat — Normal Fire ──────────────────────────────────────────────────
+// Bases CAN be targeted and destroyed. Range 0 allows firing at same-cell targets.
+// Cruiser (rng=0) and Lt.Cruiser (rng=0) fire only at co-occupying ships/bases.
+function doFire(){
+  const own=ownShip(), en=enemyShip();
+  if(!own){           G.msg="Select your ship first."; return; }
+  if(own.isBase()){   G.msg="Bases can't fire."; return; }
+  if(!en){            G.msg="Click an enemy or enemy base to target, then [F]."; return; }
+  if(!own.canFire()){ G.msg=`${own.name} has no shots left.`; return; }
+  const dist=manhattan(own.row,own.col,en.row,en.col);
+  if(dist>own.rng){   G.msg=`Out of range — dist ${dist}, range ${own.rng}.`; return; }
+  en.hp-=own.dmg;
+  own.shotsUsed++;
+  const dead=!en.alive();
+  G.msg=`${own.name} fires! ${en.name} takes ${own.dmg} dmg.${dead?' DESTROYED!':''}`;
+  if(dead){ G.ships=G.ships.filter(s=>s!==en); clearEnemySel(); }
+  if(own.exhausted()){ clearAllSel(); endTurn(); }
+}
+
+// §15 ── Combat — Aircraft Dogfight ───────────────────────────────────────────
+// [L] → choose direction → dogfight space is the adjacent cell in that direction.
+// Count fighters/bombers from ALL own and enemy ships at cells adjacent to dogfight space.
+// If own fighters outnumber enemy fighters: damage from fighter AND bomber advantage.
+// If not: no damage.
+function doDogfight(launcherShip,dr,dc){
+  const dogRow=launcherShip.row+dr, dogCol=launcherShip.col+dc;
+  if(!inBounds(dogRow,dogCol)){ G.msg="Can't launch aircraft off the board."; return; }
+  if(launcherShip.dogfightUsed){ G.msg="This ship already launched aircraft this turn."; return; }
+
+  let atkF=0, atkB=0, defF=0, defB=0;
+  [[-1,0],[1,0],[0,-1],[0,1]].forEach(([ar,ac])=>{
+    const nr=dogRow+ar, nc=dogCol+ac;
+    if(!inBounds(nr,nc)) return;
+    G.ships.filter(s=>s.alive()&&!s.isBase()&&s.row===nr&&s.col===nc).forEach(s=>{
+      if(s.player===G.turn){ atkF+=s.numFighters; atkB+=s.numBombers; }
+      else                  { defF+=s.numFighters; defB+=s.numBombers; }
+    });
+  });
+
+  const fDiff=atkF-defF, bDiff=atkB-defB;
+  let dmgMsg;
+  if(fDiff>0){
+    let totalDmg=fDiff*0.25;
+    if(bDiff>0) totalDmg+=bDiff*0.50;
+    const targets=G.ships.filter(s=>s.alive()&&!s.isBase()&&s.player===3-G.turn&&s.row===dogRow&&s.col===dogCol);
+    if(targets.length>0){
+      const each=totalDmg/targets.length;
+      targets.forEach(t=>{ t.hp-=each; });
+      G.ships=G.ships.filter(s=>s.alive());
+      dmgMsg=` ${totalDmg.toFixed(2)} dmg to ${targets.length} ship(s)!`;
+    } else {
+      dmgMsg=' No enemy ships at dogfight space.';
+    }
+  } else {
+    dmgMsg=` No damage — enemy air superiority (${defF}F vs ${atkF}F).`;
+  }
+
+  launcherShip.dogfightUsed=true;
+  G.dogfightMode=false; G.dogfightCells=[]; G.dogfightShipId=null;
+  G.msg=`Aircraft at ${colLabel(dogCol)}${NODES-dogRow}!${dmgMsg}`;
+}
+
+// §16 ── Build System ──────────────────────────────────────────────────────────
+// Builds use the LOCAL scrap stored on the base ship at the build location.
+// Neutral and own-player bases can be built at.
+// Fighter/Bomber add aircraft to any ship at the base with remaining capacity.
+function doBuild(kind){
+  const base=G.buildBase;
+  if(!base||!base.alive()){ G.msg='Base no longer exists.'; G.showBuild=false; return; }
+  const d=SHIP_DEFS[kind];
+  if(base.scrap<d.cost){ G.msg=`Not enough scrap here! (Base: ${base.scrap}, need ${d.cost})`; return; }
+
+  if(SHIP_ITEMS.includes(kind)){
+    const sel=ownShip();
+    const pref=(sel&&sel.row===base.row&&sel.col===base.col&&!sel.isBase()&&sel.totalAircraft()<sel.maxAircraft)?sel:null;
+    const target=pref||G.ships.find(s=>s.alive()&&!s.isBase()&&s.player===G.turn&&s.row===base.row&&s.col===base.col&&s.totalAircraft()<s.maxAircraft);
+    if(!target){ G.msg='No ship with free aircraft capacity here.'; return; }
+    base.scrap-=d.cost;
+    if(kind==='fighter') target.numFighters++;
+    else                 target.numBombers++;
+    const rem=target.maxAircraft-target.totalAircraft();
+    G.msg=`${d.name} loaded onto ${target.name}! (${rem} slot${rem!==1?'s':''} left)`;
+    return;
+  }
+
+  const s=new Ship(kind,G.turn,base.row,base.col);
+  s.hasMoved=true; s.movesLeft=0; s.shotsUsed=s.shotsPerTurn;
+  base.scrap-=d.cost;
+  G.ships.push(s);
+  G.msg=`Built ${d.name}! (-${d.cost} scrap from base)`;
+  selectOwn(ownShip()||s);
+}
+
+// §17 ── Click Handler ─────────────────────────────────────────────────────────
+// Click #1 on a node  → select own ship/base there (isSelected = true)
+// Click #2 on same node (own already selected) → ALSO select enemy there (isEnemySelected = true)
+// Click #3 on same node (both selected) → clear all
+// Clicking a different node starts fresh.
+canvas.addEventListener('click',e=>{
+  if(G.gameOver) return;
+  const rect=canvas.getBoundingClientRect();
+  const sx=W/rect.width, sy=H/rect.height;
+  const mx=(e.clientX-rect.left)*sx, my=(e.clientY-rect.top)*sy;
+  if(mx>=BOARD_W||my>=BOARD_H) return;
+  if(G.showBuild){ handleBuildClick(mx,my); return; }
+
+  const col=Math.max(0,Math.min(NODES-1,Math.round((mx-MARGIN)/SPACE)));
+  const row=Math.max(0,Math.min(NODES-1,Math.round((my-MARGIN)/SPACE)));
+  const cur=G.turn;
+
+  // Own ships first (for selectability), then own/neutral bases
+  const ownHere=[
+    ...G.ships.filter(s=>s.alive()&&s.row===row&&s.col===col&&s.player===cur&&!s.isBase()),
+    ...G.ships.filter(s=>s.alive()&&s.row===row&&s.col===col&&s.isBase()&&(s.player===cur||s.player===0)),
+  ];
+  // Enemy ships first, then enemy bases
+  const enemyHere=[
+    ...G.ships.filter(s=>s.alive()&&s.row===row&&s.col===col&&s.player===3-cur&&!s.isBase()),
+    ...G.ships.filter(s=>s.alive()&&s.row===row&&s.col===col&&s.player===3-cur&&s.isBase()),
+  ];
+
+  const prevOwn   =ownShip();
+  const prevEnemy =enemyShip();
+  const ownHereNow   =prevOwn   &&prevOwn.row===row   &&prevOwn.col===col;
+  const enemyHereNow =prevEnemy &&prevEnemy.row===row &&prevEnemy.col===col;
+
+  if (ownHere.length > 0) {
+    const shipToSelect = ownHere[0];
+    if (shipToSelect.id !== G.selectedId) {
+      selectOwn(shipToSelect);
+    }
+    return;
+  }
+
+  if (enemyHere.length > 0) {
+    const shipToSelect = enemyHere[0];
+    if (shipToSelect.id !== G.enemySelId) {
+      selectEnemy(shipToSelect);
+    }
+    return;
+  }
+
+  clearAllSel();
+  G.msg = `Player ${cur}'s turn — click a ship to select.`;
+});
+
+// Build menu click areas: 4 ship cards (row1) + 2 aircraft cards (row2)
+function handleBuildClick(mx,my){
+  const mw=500,mh=240,bx=(BOARD_W-mw)/2,by=(BOARD_H-mh)/2;
+  if(mx<bx||mx>bx+mw||my<by||my>by+mh){ G.showBuild=false; G.buildBase=null; return; }
+  const cw=(mw-24)/4, r1y=by+34, r1h=56;
+  for(let i=0;i<4;i++){
+    if(mx>=bx+6+i*(cw+2)&&mx<=bx+6+i*(cw+2)+cw&&my>=r1y&&my<=r1y+r1h) doBuild(BUYABLE[i]);
+  }
+  const aw=(mw-14)/2, r2y=by+142, r2h=56;
+  for(let i=0;i<2;i++){
+    if(mx>=bx+6+i*(aw+2)&&mx<=bx+6+i*(aw+2)+aw&&my>=r2y&&my<=r2y+r2h) doBuild(BUYABLE[4+i]);
+  }
+}
+
+// §18 ── Keyboard Handler ──────────────────────────────────────────────────────
+document.addEventListener('keydown',e=>{
+  if(G.gameOver){ if(e.key==='r'||e.key==='R') newGame(); return; }
+
+  if(e.key==='Escape'){
+    G.showBuild=false; G.buildBase=null; G.soloMode=false;
+    G.dogfightMode=false; G.dogfightCells=[]; G.dogfightShipId=null;
+    clearAllSel(); G.msg=`Player ${G.turn}'s turn.`; return;
+  }
+  if(e.key==='x'||e.key==='X'){ e.preventDefault(); clearAllSel(); endTurn(); return; }
+  if(e.key==='r'||e.key==='R'){ if(turnSnapshot) restoreG(turnSnapshot); return; }
+
+  // ── Build menu open ───────────────────────────────────────────────────────
+  if(G.showBuild){
+    const map={'1':0,'2':1,'3':2,'4':3,'5':4,'6':5};
+    if(e.key in map) doBuild(BUYABLE[map[e.key]]);
+    if(e.key==='Escape'||e.key==='b'||e.key==='B'){ G.showBuild=false; G.buildBase=null; }
+    return;
+  }
+
+  const own=ownShip();
+
+  // ── G: solo-move toggle ───────────────────────────────────────────────────
+  if(e.key==='g'||e.key==='G'){
+    if(!own||own.isBase()){ G.msg="Select a ship first."; return; }
+    G.soloMode=!G.soloMode;
+    G.msg=G.soloMode?`Solo mode ON — moves only ${own.name}.`:`Solo mode OFF.`;
+    return;
+  }
+
+  // ── C: charge hyperdrive ──────────────────────────────────────────────────
+  if(e.key==='c'||e.key==='C'){
+    if(!own){ G.msg="Select a ship first."; return; }
+    if(own.isBase()){ G.msg="Bases cannot hyperdrive."; return; }
+    if(own.hasMoved||own.movesLeft<own.moveRange){ G.msg="Cannot charge after moving."; return; }
+    const targets=G.soloMode?[own]:fleetAt(own.row,own.col,G.turn).filter(s=>!s.isBase());
+    targets.forEach(s=>{ s.charged=true; s.chargeStartRow=s.row; s.chargeStartCol=s.col; s.movesLeft=0; });
+    G.moveCells=[];
+    G.msg=`${G.soloMode?own.name:'Fleet'} charged — hold position to hyperdrive next turn.`;
+    return;
+  }
+
+  // ── M: cycle own selection at node ───────────────────────────────────────
+  if(e.key==='m'||e.key==='M'){
+    if(!own){ G.msg="Select a ship first."; return; }
+    const list=ownOrNeutralAtNode(own.row,own.col);
+    if(list.length<=1){ G.msg="Only one ship/base here."; return; }
+    selectOwn(list[(list.findIndex(s=>s.id===G.selectedId)+1)%list.length]);
+    return;
+  }
+
+  // ── N: cycle enemy target at node ────────────────────────────────────────
+  if(e.key==='n'||e.key==='N'){
+    const en=enemyShip();
+    if(!en){ G.msg="Target an enemy first."; return; }
+    const list=enemyAtNode(en.row,en.col);
+    if(list.length<=1){ G.msg="Only one target there."; return; }
+    selectEnemy(list[(list.findIndex(s=>s.id===G.enemySelId)+1)%list.length]);
+    return;
+  }
+
+  // ── F: fire gun ───────────────────────────────────────────────────────────
+  if(e.key==='f'||e.key==='F'){ doFire(); return; }
+
+  // ── L: launch aircraft ────────────────────────────────────────────────────
+  if(e.key==='l'||e.key==='L'){
+    if(!own||own.isBase()){ G.msg="Select a ship first."; return; }
+    const fleet=fleetAt(own.row,own.col,G.turn).filter(s=>!s.isBase());
+    const totalAC=fleet.reduce((s,sh)=>s+sh.totalAircraft(),0);
+    if(totalAC===0){ G.msg="No aircraft here — buy fighters/bombers from a base."; return; }
+    if(own.dogfightUsed){ G.msg="This ship already launched aircraft this turn."; return; }
+    G.dogfightMode=true; G.dogfightShipId=own.id;
+    G.dogfightCells=[[-1,0],[1,0],[0,-1],[0,1]]
+      .map(([dr,dc])=>[own.row+dr,own.col+dc]).filter(([r,c])=>inBounds(r,c));
+    G.msg="AIRCRAFT: WASD to choose dogfight direction. ESC cancels.";
+    return;
+  }
+
+  // ── WASD / Arrows ─────────────────────────────────────────────────────────
+  const DIRS={
+    w:[-1,0],W:[-1,0],ArrowUp:[-1,0],
+    s:[ 1,0],S:[ 1,0],ArrowDown:[ 1,0],
+    a:[0,-1],A:[0,-1],ArrowLeft:[0,-1],
+    d:[0, 1],D:[0, 1],ArrowRight:[0, 1],
+  };
+  if(e.key in DIRS){
+    e.preventDefault();
+    const [dr,dc]=DIRS[e.key];
+
+    // Dogfight direction pick
+    if(G.dogfightMode){
+      const launcher=G.ships.find(s=>s.id===G.dogfightShipId);
+      if(!launcher){ G.dogfightMode=false; G.dogfightCells=[]; G.dogfightShipId=null; return; }
+      doDogfight(launcher,dr,dc); return;
+    }
+
+    if(!own){         G.msg="Select a ship first."; return; }
+    if(own.isBase()){ G.msg="Bases can't move."; return; }
+
+    const nr=own.row+dr, nc=own.col+dc;
+    if(!inBounds(nr,nc)){ G.msg="Can't move off the board."; return; }
+
+    const isReturn=own.hasMoved&&nr===own.prevRow&&nc===own.prevCol;
+    if(isReturn){ doReturnMove(own,G.soloMode); return; }
+
+    if(own.isHyperdriving&&own.hyperDir!==null){
+      if(dr!==own.hyperDir[0]||dc!==own.hyperDir[1]){
+        const names={'-10':'up','10':'down','0-1':'left','01':'right'};
+        G.msg=`Hyperdrive locked — must continue ${names[`${own.hyperDir[0]}${own.hyperDir[1]}`]||'same dir'}.`;
+        return;
+      }
+    }
+
+    const range=fleetMoveRange(own.row,own.col,G.turn);
+    if(range===0){
+      if(own.hasMoved) G.msg="Out of moves — return to origin to undo.";
+      else             G.msg=`${own.name} has no moves left.`;
+      return;
+    }
+
+    doMoveShip(own,nr,nc,G.soloMode,[dr,dc]);
+    return;
+  }
+
+  // ── B: open/close build menu ──────────────────────────────────────────────
+  if(e.key==='b'||e.key==='B'){
+    if(G.showBuild){ G.showBuild=false; G.buildBase=null; G.msg=`Player ${G.turn}'s turn.`; return; }
+    if(!own){ G.msg="Select a ship or base first."; return; }
+    const base=G.ships.find(s=>s.alive()&&s.isBase()&&s.row===own.row&&s.col===own.col);
+    if(!base){ G.msg="No base at this node."; return; }
+    if(base.player===3-G.turn){ G.msg="Enemy controls this base."; return; }
+    G.buildBase=base; G.showBuild=true;
+    G.msg=`Build menu — Base scrap: ${base.scrap}. [B] or click outside to close.`;
+    return;
+  }
+});
+
+// §19 ── Draw — Stars & Grid ───────────────────────────────────────────────────
+function drawStars(){
+  stars.forEach(s=>{
+    ctx.globalAlpha=s.a; ctx.fillStyle='#7888bb';
+    ctx.beginPath(); ctx.arc(s.x,s.y,s.r,0,Math.PI*2); ctx.fill();
+  });
+  ctx.globalAlpha=1;
+}
+
+function drawGrid(){
+  ctx.fillStyle=C.board; ctx.fillRect(0,0,BOARD_W,BOARD_H);
+  ctx.strokeStyle=C.gridLine; ctx.lineWidth=1;
+  for(let r=0;r<NODES;r++){ ctx.beginPath(); ctx.moveTo(nx(0),ny(r)); ctx.lineTo(nx(NODES-1),ny(r)); ctx.stroke(); }
+  for(let c=0;c<NODES;c++){ ctx.beginPath(); ctx.moveTo(nx(c),ny(0)); ctx.lineTo(nx(c),ny(NODES-1)); ctx.stroke(); }
+  // Coordinate labels
+  ctx.font='9px Segoe UI'; ctx.fillStyle='rgba(40,55,100,0.9)';
+  for(let c=0;c<NODES;c++){ ctx.textAlign='center'; ctx.textBaseline='bottom'; ctx.fillText(colLabel(c),nx(c),ny(0)-5); }
+  for(let r=0;r<NODES;r++){ ctx.textAlign='right'; ctx.textBaseline='middle'; ctx.fillText(NODES-r,nx(0)-5,ny(r)); }
+}
+
+// §20 ── Draw — Ships on Board ────────────────────────────────────────────────
+// Bases are circles (large, styled by ownership).
+// Combat ships are small squares with sym label.
+function drawShipOnBoard(s,xOff=0,yOff=0){
+  const x=nx(s.col)+xOff, y=ny(s.row)+yOff;
+  const sz=SHIP_SZ[s.kind]||9;
+  const col=s.player===1?C.p1:s.player===2?C.p2:C.base;
+  const faded=s.exhausted()&&!s.charged&&!s.isHyperdriving;
+  const dc=faded?C.dim:col;
+
+  ctx.save();
+  if(s.charged||s.isHyperdriving){
+    ctx.shadowBlur=14; ctx.shadowColor=s.player===1?'#00b4ff':'#ff4a3c';
+  }
+
+  if(s.isBase()){
+    // Circle whose fill color reflects ownership — no ring stroke
+    const baseBodyCol = s.player===1?'rgba(0,90,180,0.72)':s.player===2?'rgba(180,30,10,0.72)':'rgba(26,34,70,0.65)';
+    const baseLabelCol= s.player===1?C.p1:s.player===2?C.p2:C.base;
+    ctx.beginPath(); ctx.arc(x,y,sz,0,Math.PI*2);
+    ctx.fillStyle=baseBodyCol; ctx.fill();
+    ctx.shadowBlur=0;
+    ctx.fillStyle=baseLabelCol; ctx.font='bold 7px Segoe UI';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText('BA',x,y);
+    // HP bar below circle
+    const hpFrac=s.hp/s.maxHp;
+    ctx.fillStyle='#0a0810'; ctx.fillRect(x-9,y+sz+2,18,3);
+    ctx.fillStyle=hpFrac>0.5?C.hpFull:C.hpLow;
+    ctx.fillRect(x-9,y+sz+2,Math.round(18*hpFrac),3);
+  } else {
+    const bg=faded?'#080c18':(s.player===1?'#00182e':'#1c0404');
+    ctx.fillStyle=bg; ctx.fillRect(x-sz,y-sz,sz*2,sz*2);
+    ctx.strokeStyle=dc; ctx.lineWidth=1.6; ctx.strokeRect(x-sz,y-sz,sz*2,sz*2);
+    ctx.shadowBlur=0;
+    ctx.fillStyle=dc; ctx.font=`bold ${sz<=8?6:sz<=10?7:9}px Segoe UI`;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(s.sym,x,y);
+    if(s.totalAircraft()>0){
+      ctx.font='5px Segoe UI'; ctx.fillStyle=dc;
+      ctx.fillText(`${s.numFighters}F${s.numBombers}B`,x,y+sz+5);
+    }
+  }
+  ctx.restore();
+
+  // Selection ring
+  if(s.isSelected||s.isEnemySelected){
+    ctx.strokeStyle=s.isEnemySelected?'#ff8800':C.selWhite; ctx.lineWidth=2;
+    const r=sz+6;
+    if(s.isBase()){
+      ctx.beginPath(); ctx.arc(x,y,r,0,Math.PI*2); ctx.stroke();
+    } else {
+      ctx.strokeRect(x-r,y-r,r*2,r*2);
+    }
+  }
+}
+
+function stackOffsets(n){
+  if(n===1) return [[0,0]];
+  if(n===2) return [[-5,-5],[5,5]];
+  const out=[];
+  for(let i=0;i<n;i++){
+    const a=(i/n)*Math.PI*2;
+    out.push([Math.round(Math.cos(a)*9),Math.round(Math.sin(a)*9)]);
+  }
+  return out;
+}
+
+function drawAllShips(){
+  const nodeMap=new Map();
+  G.ships.forEach(s=>{
+    if(!s.alive()) return;
+    const k=`${s.row},${s.col}`;
+    if(!nodeMap.has(k)) nodeMap.set(k,[]);
+    nodeMap.get(k).push(s);
+  });
+  nodeMap.forEach(arr=>{
+    const bases=arr.filter(s=>s.isBase());
+    const ships=arr.filter(s=>!s.isBase());
+    // Bases ALWAYS drawn at exact node position — never offset by fleet stacking
+    bases.forEach(b=>drawShipOnBoard(b,0,0));
+    // Combat ships get stacked offsets when multiple are present
+    const offsets=stackOffsets(ships.length);
+    ships.forEach((s,i)=>drawShipOnBoard(s,offsets[i][0],offsets[i][1]));
+    if(ships.length>1){
+      const x=nx(ships[0].col), y=ny(ships[0].row);
+      const sz=SHIP_SZ[ships[0].kind]||9;
+      ctx.fillStyle=C.base; ctx.font='bold 7px Segoe UI';
+      ctx.textAlign='left'; ctx.textBaseline='top';
+      ctx.fillText('×'+ships.length,x+sz+2,y-sz-1);
+    }
+  });
+}
+
+// §21 ── Draw — Move / Dogfight Dots ──────────────────────────────────────────
+function drawMoveDots(){
+  G.moveCells.forEach(([r,c])=>{
+    ctx.fillStyle=C.moveDot;
+    ctx.beginPath(); ctx.arc(nx(c),ny(r),6,0,Math.PI*2); ctx.fill();
+  });
+}
+
+function drawDogfightDots(){
+  if(!G.dogfightMode) return;
+  G.dogfightCells.forEach(([r,c])=>{
+    ctx.fillStyle=C.dogDot;
+    ctx.beginPath(); ctx.arc(nx(c),ny(r),9,0,Math.PI*2); ctx.fill();
+    ctx.strokeStyle='#ff6000'; ctx.lineWidth=2;
+    ctx.beginPath(); ctx.arc(nx(c),ny(r),13,0,Math.PI*2); ctx.stroke();
+  });
+}
+
+// §22 ── Draw — Sidebar ────────────────────────────────────────────────────────
+// Clean display: large HP and shots numbers only. Aircraft capacity bar below.
+function shipColor(s){ return s.player===1?C.p1:s.player===2?C.p2:C.base; }
+
+function drawShipPreview(ship,cx,cy){
+  const col=shipColor(ship);
+  if(ship.isBase()){
+    const sz=26;
+    const baseBodyCol=ship.player===1?'rgba(0,90,180,0.72)':'rgba(180,30,10,0.72)':'rgba(26,34,70,0.65)';
+    ctx.beginPath(); ctx.arc(cx,cy,sz,0,Math.PI*2);
+    ctx.fillStyle=baseBodyCol; ctx.fill();
+    ctx.fillStyle=col; ctx.font='bold 12px Segoe UI';
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText('BA',cx,cy);
+  } else {
+    const sz=ship.kind==='cruiser'?30:ship.kind==='ltcruiser'?24:ship.kind==='destroyer'?18:14;
+    const bg=ship.player===1?'#001830':ship.player===2?'#1a0404':'#101828';
+    ctx.fillStyle=bg; ctx.fillRect(cx-sz,cy-sz,sz*2,sz*2);
+    ctx.strokeStyle=col; ctx.lineWidth=2; ctx.strokeRect(cx-sz,cy-sz,sz*2,sz*2);
+    ctx.strokeStyle=col+'44'; ctx.lineWidth=1;
+    ctx.strokeRect(cx-sz+4,cy-sz+4,(sz-4)*2,(sz-4)*2);
+    ctx.fillStyle=col; ctx.font=`bold ${sz>=24?15:sz>=18?12:10}px Segoe UI`;
+    ctx.textAlign='center'; ctx.textBaseline='middle';
+    ctx.fillText(ship.sym,cx,cy);
+  }
+}
+
+function drawAircraftBar(ship,bx,y,bw){
+  if(ship.maxAircraft<=0) return 0;
+  const total=ship.maxAircraft;
+  const slotW=Math.floor(bw/total);
+  const bh=9;
+  for(let i=0;i<total;i++){
+    const sx=bx+i*slotW;
+    let fill='#0a0810';
+    if(i<ship.numFighters)                         fill=C.fighter;
+    else if(i<ship.numFighters+ship.numBombers)    fill=C.bomber;
+    ctx.fillStyle='#0a0810'; ctx.fillRect(sx,y,slotW-1,bh);
+    ctx.fillStyle=fill;      ctx.fillRect(sx,y,slotW-1,bh);
+  }
+  ctx.strokeStyle='#1a2040'; ctx.lineWidth=0.8;
+  for(let i=1;i<total;i++){
+    const sx=bx+i*slotW;
+    ctx.beginPath(); ctx.moveTo(sx,y); ctx.lineTo(sx,y+bh); ctx.stroke();
+  }
+  return bh+4;
+}
+
+function drawSidebarCard(ship,startY,label){
+  const sx=BOARD_W, cx=sx+SIDEBAR/2;
+  let y=startY;
+
+  ctx.fillStyle=C.dimText; ctx.font='bold 10px Segoe UI';
+  ctx.textAlign='center'; ctx.textBaseline='top';
+  ctx.fillText(label,cx,y); y+=16;
+
+  if(!ship){
+    ctx.fillStyle=C.dim; ctx.font='11px Segoe UI';
+    ctx.textAlign='center'; ctx.fillText('—',cx,y+4);
+    return y+22;
+  }
+
+  const col=shipColor(ship);
+  drawShipPreview(ship,cx,y+32); y+=72;
+
+  // Ship name
+  ctx.fillStyle=col; ctx.font='bold 13px Segoe UI';
+  ctx.textAlign='center'; ctx.textBaseline='top';
+  ctx.fillText(ship.name,cx,y); y+=18;
+
+  // Status badges
+  if(!ship.isBase()){
+    if(G.dogfightMode&&ship.isSelected){ ctx.fillStyle='#ff6000'; ctx.font='bold 9px Segoe UI'; ctx.textAlign='center'; ctx.fillText('AIRCRAFT TARGETING',cx,y); y+=13; }
+    if(ship.isHyperdriving)            { ctx.fillStyle='#00b4ff'; ctx.font='bold 9px Segoe UI'; ctx.textAlign='center'; ctx.fillText('HYPERDRIVE',cx,y); y+=13; }
+    else if(ship.charged)              { ctx.fillStyle=C.hpMid;   ctx.font='bold 9px Segoe UI'; ctx.textAlign='center'; ctx.fillText('CHARGING',cx,y); y+=13; }
+    if(G.soloMode&&ship.isSelected)    { ctx.fillStyle=C.gold;    ctx.font='bold 9px Segoe UI'; ctx.textAlign='center'; ctx.fillText('SOLO',cx,y); y+=13; }
+  }
+
+  y+=4;
+
+  if(ship.isBase()){
+    // Base: show HP and scrap large
+    ctx.textAlign='left'; ctx.textBaseline='top';
+    ctx.fillStyle=C.dimText; ctx.font='11px Segoe UI'; ctx.fillText('HP',sx+14,y);
+    const hpStr=`${typeof ship.hp==='number'&&ship.hp%1!==0?ship.hp.toFixed(1):ship.hp}/${ship.maxHp}`;
+    ctx.fillStyle=ship.hp/ship.maxHp>0.5?C.hpFull:C.hpLow; ctx.font='bold 22px Segoe UI';
+    ctx.textAlign='right'; ctx.fillText(hpStr,sx+SIDEBAR-14,y); y+=30;
+
+    ctx.textAlign='left'; ctx.fillStyle=C.dimText; ctx.font='11px Segoe UI'; ctx.fillText('Scrap',sx+14,y);
+    ctx.fillStyle=C.gold; ctx.font='bold 22px Segoe UI';
+    ctx.textAlign='right'; ctx.fillText(ship.scrap,sx+SIDEBAR-14,y); y+=30;
+
+    // HP bar
+    const bw=SIDEBAR-28, bxp=sx+14;
+    ctx.fillStyle='#0a0810'; ctx.fillRect(bxp,y,bw,4);
+    const frac=Math.max(0,ship.hp/ship.maxHp);
+    ctx.fillStyle=frac>0.5?C.hpFull:frac>0.25?C.hpMid:C.hpLow;
+    ctx.fillRect(bxp,y,Math.round(bw*frac),4); y+=10;
+  } else {
+    // Combat ship: show HP and shots large
+    const bxp=sx+14, bw=SIDEBAR-28;
+
+    ctx.textAlign='left'; ctx.textBaseline='top';
+    ctx.fillStyle=C.dimText; ctx.font='11px Segoe UI'; ctx.fillText('HP',bxp,y);
+    const hpStr=`${typeof ship.hp==='number'&&ship.hp%1!==0?ship.hp.toFixed(1):Math.ceil(ship.hp)}/${ship.maxHp}`;
+    const hpFrac=Math.max(0,ship.hp/ship.maxHp);
+    ctx.fillStyle=hpFrac>0.5?C.hpFull:hpFrac>0.25?C.hpMid:C.hpLow;
+    ctx.font='bold 24px Segoe UI'; ctx.textAlign='right'; ctx.fillText(hpStr,sx+SIDEBAR-14,y); y+=32;
+
+    // HP bar
+    ctx.fillStyle='#0a0810'; ctx.fillRect(bxp,y,bw,4);
+    ctx.fillStyle=hpFrac>0.5?C.hpFull:hpFrac>0.25?C.hpMid:C.hpLow;
+    ctx.fillRect(bxp,y,Math.round(bw*hpFrac),4); y+=10;
+
+    ctx.textAlign='left'; ctx.fillStyle=C.dimText; ctx.font='11px Segoe UI'; ctx.fillText('Shots',bxp,y);
+    const shotsLeft=ship.shotsPerTurn-ship.shotsUsed;
+    ctx.fillStyle=shotsLeft>0?C.white:C.dim; ctx.font='bold 24px Segoe UI';
+    ctx.textAlign='right'; ctx.fillText(`${shotsLeft}/${ship.shotsPerTurn}`,sx+SIDEBAR-14,y); y+=32;
+
+    // Aircraft bar
+    if(ship.maxAircraft>0){
+      ctx.fillStyle=C.dimText; ctx.font='9px Segoe UI';
+      ctx.textAlign='left'; ctx.textBaseline='top';
+      ctx.fillText(`Aircraft (${ship.totalAircraft()}/${ship.maxAircraft})`,bxp,y); y+=11;
+      y+=drawAircraftBar(ship,bxp,y,bw);
+    }
+  }
+
+  return y+6;
+}
+
+function drawSidebar(){
+  const sx=BOARD_W;
+  ctx.fillStyle=C.sidebarBg; ctx.fillRect(sx,0,SIDEBAR,BOARD_H);
+  ctx.strokeStyle=C.sidebarDiv; ctx.lineWidth=1.5;
+  ctx.beginPath(); ctx.moveTo(sx,0); ctx.lineTo(sx,BOARD_H); ctx.stroke();
+
+  let y=10;
+  y=drawSidebarCard(ownShip(),y,'SELECTED'); y+=6;
+  ctx.strokeStyle=C.sidebarDiv; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(sx+10,y); ctx.lineTo(sx+SIDEBAR-10,y); ctx.stroke(); y+=8;
+  drawSidebarCard(enemyShip(),y,'TARGET');
+
+  const ky=BOARD_H-118;
+  ctx.strokeStyle=C.sidebarDiv; ctx.lineWidth=1;
+  ctx.beginPath(); ctx.moveTo(sx+10,ky); ctx.lineTo(sx+SIDEBAR-10,ky); ctx.stroke();
+  const keys=[
+    ['WASD','Move'],['C','Charge HD'],['G','Solo move'],
+    ['F','Fire (gun)'],['L','Launch aircraft'],
+    ['M','Cycle own'],['N','Cycle enemy'],
+    ['B','Build menu'],['X','End turn'],['R','Undo turn'],
+  ];
+  ctx.font='10px Segoe UI'; ctx.textBaseline='top';
+  keys.forEach(([k,desc],i)=>{
+    const ry=ky+4+i*12;
+    ctx.fillStyle=C.p1; ctx.textAlign='left'; ctx.fillText(`[${k}]`,sx+10,ry);
+    ctx.fillStyle=C.dimText; ctx.fillText(desc,sx+52,ry);
+  });
+}
+
+// §23 ── Draw — Bottom Panel ───────────────────────────────────────────────────
+function drawPanel(){
+  const py=BOARD_H;
+  ctx.fillStyle=C.panelBg; ctx.fillRect(0,py,W,PANEL);
+  ctx.strokeStyle=C.panelLine; ctx.lineWidth=1.5;
+  ctx.beginPath(); ctx.moveTo(0,py); ctx.lineTo(W,py); ctx.stroke();
+
+  const p1c=G.turn===1?C.p1:C.dimText, p2c=G.turn===2?C.p2:C.dimText;
+  ctx.textBaseline='top';
+  ctx.font='bold 13px Segoe UI'; ctx.textAlign='left';  ctx.fillStyle=p1c; ctx.fillText('PLAYER 1',12,py+8);
+  ctx.font='bold 13px Segoe UI'; ctx.textAlign='right'; ctx.fillStyle=p2c; ctx.fillText('PLAYER 2',W-12,py+8);
+
+  ctx.font='bold 11px Segoe UI'; ctx.fillStyle=C.dimText; ctx.textAlign='center';
+  ctx.fillText(`Turn ${G.turnNum}`,BOARD_W/2,py+6);
+  ctx.font='bold 12px Segoe UI'; ctx.fillStyle=C.white;
+  ctx.fillText(G.msg,BOARD_W/2,py+24);
+
+  if(G.soloMode){
+    ctx.font='bold 10px Segoe UI'; ctx.fillStyle=C.gold;
+    ctx.fillText('SOLO MOVE  (G to cancel)',BOARD_W/2,py+46);
+  } else if(G.dogfightMode){
+    ctx.font='bold 10px Segoe UI'; ctx.fillStyle='#ff6000';
+    ctx.fillText('AIRCRAFT LAUNCH — WASD picks direction  (ESC cancels)',BOARD_W/2,py+46);
+  }
+}
+
+// §24 ── Draw — Build Menu ─────────────────────────────────────────────────────
+// Row 1: 4 ship cards (Cruiser, Lt.Cruiser, Destroyer, Corvette)
+// Row 2: 2 aircraft cards (Fighter, Bomber)
+// Scrap displayed is the base's LOCAL scrap — not a player pool.
+function drawMiniShip(kind,cx,cy,col){
+  if(kind==='cruiser'){
+    const sz=14; ctx.fillStyle='#001830'; ctx.fillRect(cx-sz,cy-sz,sz*2,sz*2);
+    ctx.strokeStyle=col; ctx.lineWidth=1.5; ctx.strokeRect(cx-sz,cy-sz,sz*2,sz*2);
+    ctx.fillStyle=col; ctx.font='bold 9px Segoe UI'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('CR',cx,cy);
+  } else if(kind==='ltcruiser'){
+    const sz=11; ctx.fillStyle='#001820'; ctx.fillRect(cx-sz,cy-sz,sz*2,sz*2);
+    ctx.strokeStyle=col; ctx.lineWidth=1.5; ctx.strokeRect(cx-sz,cy-sz,sz*2,sz*2);
+    ctx.fillStyle=col; ctx.font='bold 8px Segoe UI'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('LC',cx,cy);
+  } else if(kind==='destroyer'){
+    const sz=8; ctx.fillStyle='#001830'; ctx.fillRect(cx-sz,cy-sz,sz*2,sz*2);
+    ctx.strokeStyle=col; ctx.lineWidth=1.5; ctx.strokeRect(cx-sz,cy-sz,sz*2,sz*2);
+    ctx.fillStyle=col; ctx.font='bold 7px Segoe UI'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('DE',cx,cy);
+  } else if(kind==='corvette'){
+    const sz=6; ctx.fillStyle='#001420'; ctx.fillRect(cx-sz,cy-sz,sz*2,sz*2);
+    ctx.strokeStyle=col; ctx.lineWidth=1; ctx.strokeRect(cx-sz,cy-sz,sz*2,sz*2);
+    ctx.fillStyle=col; ctx.font='bold 6px Segoe UI'; ctx.textAlign='center'; ctx.textBaseline='middle'; ctx.fillText('CV',cx,cy);
+  } else if(kind==='fighter'){
+    ctx.fillStyle=C.fighter;
+    ctx.beginPath(); ctx.moveTo(cx,cy-12); ctx.lineTo(cx+9,cy+8); ctx.lineTo(cx-9,cy+8); ctx.closePath();
+    ctx.fill(); ctx.strokeStyle='#a0b8d0'; ctx.lineWidth=1; ctx.stroke();
+  } else if(kind==='bomber'){
+    ctx.fillStyle=C.bomber;
+    ctx.beginPath(); ctx.moveTo(cx,cy-8); ctx.lineTo(cx+14,cy+8); ctx.lineTo(cx-14,cy+8); ctx.closePath();
+    ctx.fill(); ctx.strokeStyle='#667788'; ctx.lineWidth=1; ctx.stroke();
+  }
+}
+
+function drawBuildMenu(){
+  if(!G.buildBase) return;
+  const base=G.buildBase;
+  const mw=500,mh=230,bx=(BOARD_W-mw)/2,by=(BOARD_H-mh)/2;
+  ctx.fillStyle='rgba(4,6,18,0.97)';
+  ctx.strokeStyle=C.gold; ctx.lineWidth=2;
+  roundRect(ctx,bx,by,mw,mh,10); ctx.fill(); ctx.stroke();
+
+  ctx.font='bold 13px Segoe UI'; ctx.fillStyle=C.gold;
+  ctx.textAlign='center'; ctx.textBaseline='top';
+  ctx.fillText(`BUILD   Base scrap: ${base.scrap}   [B] to close`,bx+mw/2,by+8);
+
+  const pcol=G.turn===1?C.p1:C.p2;
+  const cw=(mw-28)/4, r1y=by+30, r1h=56;
+  ['cruiser','ltcruiser','destroyer','corvette'].forEach((kind,i)=>{
+    const d=SHIP_DEFS[kind], aff=base.scrap>=d.cost;
+    const xi=bx+6+i*(cw+3);
+    ctx.strokeStyle=aff?pcol:C.dim; ctx.lineWidth=1.3;
+    roundRect(ctx,xi,r1y,cw,r1h,4);
+    ctx.fillStyle=aff?'rgba(0,20,50,0.95)':'rgba(6,8,18,0.95)'; ctx.fill(); ctx.stroke();
+    drawMiniShip(kind,xi+22,r1y+r1h/2,aff?pcol:C.dim);
+    ctx.textAlign='left'; ctx.textBaseline='middle';
+    ctx.fillStyle=aff?C.white:C.dim; ctx.font='bold 9px Segoe UI';
+    ctx.fillText(`[${i+1}] ${d.name}`,xi+42,r1y+r1h/2-8);
+    ctx.fillStyle=aff?C.gold:C.dim; ctx.font='9px Segoe UI';
+    ctx.fillText(`${d.cost} scrap`,xi+42,r1y+r1h/2+6);
+  });
+
+  ctx.fillStyle=C.dimText; ctx.font='bold 10px Segoe UI'; ctx.textAlign='center'; ctx.textBaseline='top';
+  ctx.fillText('AIRCRAFT  (load onto a ship with free capacity)',bx+mw/2,by+96);
+
+  const aw=(mw-16)/2, r2y=by+114, r2h=56;
+  [['fighter','5'],['bomber','6']].forEach(([kind,key],i)=>{
+    const d=SHIP_DEFS[kind], aff=base.scrap>=d.cost;
+    const acol=kind==='fighter'?C.fighter:C.bomber;
+    const xi=bx+6+i*(aw+4);
+    ctx.strokeStyle=aff?acol:C.dim; ctx.lineWidth=1.3;
+    roundRect(ctx,xi,r2y,aw,r2h,4);
+    ctx.fillStyle=aff?'rgba(10,12,24,0.95)':'rgba(6,8,18,0.95)'; ctx.fill(); ctx.stroke();
+    drawMiniShip(kind,xi+22,r2y+r2h/2,aff?acol:C.dim);
+    ctx.textAlign='left'; ctx.textBaseline='middle';
+    ctx.fillStyle=aff?C.white:C.dim; ctx.font='bold 10px Segoe UI';
+    ctx.fillText(`[${key}] ${d.name}`,xi+42,r2y+r2h/2-8);
+    ctx.fillStyle=aff?acol:C.dim; ctx.font='9px Segoe UI';
+    ctx.fillText(`${d.cost} scrap`,xi+42,r2y+r2h/2+6);
+  });
+
+  ctx.font='9px Segoe UI'; ctx.fillStyle=C.dimText; ctx.textAlign='center';
+  ctx.fillText('Click outside or [B] to close',bx+mw/2,by+mh-8);
+}
+
+function roundRect(ctx,x,y,w,h,r){
+  ctx.beginPath();
+  ctx.moveTo(x+r,y); ctx.lineTo(x+w-r,y); ctx.arcTo(x+w,y,x+w,y+r,r);
+  ctx.lineTo(x+w,y+h-r); ctx.arcTo(x+w,y+h,x+w-r,y+h,r);
+  ctx.lineTo(x+r,y+h); ctx.arcTo(x,y+h,x,y+h-r,r);
+  ctx.lineTo(x,y+r); ctx.arcTo(x,y,x+r,y,r);
+  ctx.closePath();
+}
+
+// §25 ── Draw — Game Over Overlay ─────────────────────────────────────────────
+function drawGameOver(){
+  ctx.fillStyle='rgba(0,0,0,0.84)'; ctx.fillRect(0,0,W,H);
+  const col=G.gameOver===1?C.p1:C.p2;
+  ctx.font='bold 36px Segoe UI'; ctx.fillStyle=col;
+  ctx.textAlign='center'; ctx.textBaseline='middle';
+  ctx.fillText(`PLAYER ${G.gameOver} WINS!`,BOARD_W/2,H/2-30);
+  ctx.font='18px Segoe UI'; ctx.fillStyle=C.white;
+  ctx.fillText('All enemy ships destroyed!',BOARD_W/2,H/2+10);
+  ctx.font='13px Segoe UI'; ctx.fillStyle=C.dimText;
+  ctx.fillText('Press  R  to play again',BOARD_W/2,H/2+44);
+}
+
+// §26 ── Main Loop & Resize ────────────────────────────────────────────────────
+newGame();
+
+function loop(){
+  ctx.clearRect(0,0,W,H);
+  ctx.fillStyle=C.bg; ctx.fillRect(0,0,W,H);
+  drawStars();
+  drawGrid();
+  drawMoveDots();
+  drawDogfightDots();
+  drawAllShips();
+  drawSidebar();
+  drawPanel();
+  if(G.showBuild) drawBuildMenu();
+  if(G.gameOver)  drawGameOver();
+  requestAnimationFrame(loop);
+}
+loop();
+
+function resize(){
+  const s=Math.min(window.innerWidth/W, window.innerHeight/H);
+  canvas.style.width=Math.floor(W*s)+'px';
+  canvas.style.height=Math.floor(H*s)+'px';
+}
+window.addEventListener('resize',resize);
+resize();
+</script>
+</body>
+
+</html>
