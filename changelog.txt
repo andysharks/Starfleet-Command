@@ -1,0 +1,13 @@
+VERSION 0.2 - RULEBOOK ALIGNMENT (PHASE 1)
+
+CHANGES:
+- Grid: Reverted play area back to a 10x10 grid.
+- Environment: Added `Base` class to track player-owned bases on planets.
+- Economy: Implemented Scrap generation. At the end of a turn, bases automatically generate 1 Scrap[cite: 28].
+- Ships: Replaced the generic `Ship` class with a dynamic generator that supports the 10 distinct rulebook classes (Cruiser, Dreadnaught, Fighter, etc.)[cite: 44, 45, 46, 47, 49]. 
+- Mechanics: Disabled the "must fleet with destroyers to move" rule temporarily for testing. 
+
+PENDING:
+- Ship purchasing UI.
+- Aircraft carrier deployment mechanics.
+
